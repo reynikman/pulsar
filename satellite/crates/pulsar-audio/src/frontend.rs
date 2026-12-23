@@ -11,7 +11,7 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire,
+    AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire,
     Ordering::Relaxed,
 };
 use std::sync::mpsc::{SyncSender, sync_channel};
@@ -314,6 +314,12 @@ impl FrontendHandle {
         self.inner.shared.ambient_freeze.store(freeze, Relaxed);
     }
 
+    /// Notify frontend of active TTS speaking loudness (`0` = idle, `1` = speaking <8.5/10,
+    /// `2` = loud speaking >=8.5/10) to harden OWW barge-in against self-interrupts.
+    pub fn set_speaking_mode(&self, mode: u8) {
+        self.inner.shared.speaking_mode.store(mode, Relaxed);
+    }
+
     /// Latest room ambient noise estimate (for diagnostics and non-wake triggers).
     pub fn ambient_estimate(&self) -> Option<pulsar_core::speech_policy::AmbientEstimate> {
         *lock(&self.inner.shared.ambient)
@@ -372,6 +378,8 @@ struct Shared {
     oww_gen: AtomicU32,
     /// Freeze ambient noise tracking during active voice dialog / announcements / timers.
     ambient_freeze: AtomicBool,
+    /// Active TTS speaking loudness mode (`0` = none, `1` = normal, `2` = loud >=8.5/10).
+    speaking_mode: AtomicU8,
     /// Bumped on voice epoch / mute transitions to invalidate stale ambient estimates.
     ambient_epoch: AtomicU32,
     /// Latest periodic room ambient noise snapshot.
@@ -393,6 +401,7 @@ impl Shared {
             oww_on: AtomicBool::new(false),
             oww_gen: AtomicU32::new(0),
             ambient_freeze: AtomicBool::new(false),
+            speaking_mode: AtomicU8::new(0),
             ambient_epoch: AtomicU32::new(1),
             ambient: Mutex::new(None),
             stop_lock: Mutex::new(()),
@@ -989,8 +998,49 @@ impl Biquad {
     }
 }
 
+/// Maximum age (in 16 kHz samples, 6.5 s) of ambient blocks included in an estimate so
+/// old pre-TTS silence never pollutes a fresh post-transfer/post-reply reading.
+const AMBIENT_MAX_SPAN_SAMPLES: u64 = 104_000;
+
+/// Barge-in hardening while assistant TTS is playing (`speaking_mode`: 0 = off, 1 = <8.5/10,
+/// 2 = >=8.5/10). Prevents loud SmartVolume TTS + TV mix from self-interrupting responses.
+pub(crate) fn barge_in_accepted(
+    speaking_mode: u8,
+    elapsed_samples: u64,
+    score: f32,
+    snr_db: f32,
+) -> Result<(), &'static str> {
+    match speaking_mode {
+        0 => Ok(()),
+        1 => {
+            if elapsed_samples < 5_600 {
+                return Err("barge_in_holdoff");
+            }
+            if score < 0.85 {
+                return Err("barge_in_score");
+            }
+            if snr_db < 6.0 {
+                return Err("barge_in_snr");
+            }
+            Ok(())
+        }
+        _ => {
+            if elapsed_samples < 12_800 {
+                return Err("barge_in_holdoff_loud");
+            }
+            if score < 0.90 {
+                return Err("barge_in_score_loud");
+            }
+            if snr_db < 8.0 {
+                return Err("barge_in_snr_loud");
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Rolling ambient noise tracker over VQE_OMNI 32 ms blocks (~6.1 s).
-/// Frozen while the station plays audio or runs an active voice dialog (plus 1.0 s reverb tail)
+/// Frozen while the station plays audio or runs an active voice dialog (plus 0.35 s reverb tail)
 /// so self-sound never inflates the ambient estimate. Tracks fullband energy and parallel
 /// 250–3400 Hz speech-band energy for diagnostics.
 pub(crate) struct AmbientNoiseTracker {
@@ -1054,7 +1104,7 @@ impl AmbientNoiseTracker {
         let mut n = 0usize;
         for i in 0..self.len {
             let (s, e, sb) = self.entries[i];
-            if s <= cutoff_sample {
+            if s <= cutoff_sample && cutoff_sample.saturating_sub(s) <= AMBIENT_MAX_SPAN_SAMPLES {
                 vals[n] = e;
                 sb_vals[n] = sb;
                 n += 1;
@@ -1320,6 +1370,8 @@ fn processing(
     let mut ambient_tracker = AmbientNoiseTracker::new();
     let mut ambient_unfreeze_at_sample: u64 = 0;
     let mut last_ambient_publish_ms: i64 = 0;
+    let mut last_speaking_mode: u8 = 0;
+    let mut speaking_started_sample: u64 = 0;
     let mut ana = SpectrumAnalyzer::new(model.capture_rate, period);
     if !ana.ok() {
         warn!("{}", msg::music_layout_unsupported(language()));
@@ -1470,13 +1522,21 @@ fn processing(
             continue;
         }
 
+        // Track TTS speaking start sample for barge-in holdoff.
+        let cur_speaking_mode = shared.speaking_mode.load(Relaxed);
+        if cur_speaking_mode > 0 && last_speaking_mode == 0 {
+            speaking_started_sample = level_hist.total_samples;
+        }
+        last_speaking_mode = cur_speaking_mode;
+
         // Ветка A (всегда VQE_OMNI): уровень для арбитража/OWW-гейта, трекер фонового шума и OWW.
         let omni = eng.output(VQE_OMNI);
         let spk_quiet = mean_square(&spk) < AMBIENT_SPK_ACTIVE_MSQ;
         let frozen_now = !spk_quiet || shared.ambient_freeze.load(Relaxed);
         if frozen_now {
-            // 1.0 s room-reverb tail guard after station playback/dialog ends prevents self-boost.
-            ambient_unfreeze_at_sample = level_hist.total_samples.saturating_add(16_000);
+            // 0.35 s room-reverb tail guard after station playback/dialog ends prevents self-boost
+            // while allowing fast ambient re-acquisition after quick follow-ups or transfers.
+            ambient_unfreeze_at_sample = level_hist.total_samples.saturating_add(5_600);
         }
         if let Some(d) = omni
             && !d.is_empty()
@@ -1587,7 +1647,12 @@ fn processing(
             });
             if !in_accepted_cooldown {
                 let win = level_hist.window_at(cand.end_sample);
-                match oww_window_accepted(&win) {
+                let gate = oww_window_accepted(&win).and_then(|(level_db, floor_db)| {
+                    let elapsed = cand.end_sample.saturating_sub(speaking_started_sample);
+                    barge_in_accepted(cur_speaking_mode, elapsed, cand.score, level_db - floor_db)
+                        .map(|()| (level_db, floor_db))
+                });
+                match gate {
                     Err(reason) => {
                         let dup_reject = last_rejected_log_sample.is_some_and(|prev| {
                             cand.end_sample.saturating_sub(prev) < OWW_REJECT_DEDUP_SAMPLES
@@ -2214,5 +2279,30 @@ mod tests {
         let _ = tr_f.speech_band_energy(&hum_60[..1024]);
         let e_60_out = tr_f.speech_band_energy(&hum_60[1024..]);
         assert!(e_60_out < e_60_in * 0.03, "60 Hz hum not suppressed: {e_60_out} vs {e_60_in}");
+
+        // Stale pre-TTS blocks older than 6.5 s (104_000 samples) must be excluded.
+        let mut tr_age = AmbientNoiseTracker::new();
+        for i in 1..=60u64 {
+            tr_age.push_block(i * 512, p(-95.0), p(-95.0));
+        }
+        // Jump forward 20 s (320_000 samples) after TTS and add 35 fresh TV blocks (-65 dB).
+        for i in 1..=35u64 {
+            tr_age.push_block(320_000 + i * 512, p(-65.0), p(-66.0));
+        }
+        let est_fresh = tr_age
+            .estimate_before(320_000 + 35 * 512, 25_000, 1)
+            .expect("fresh post-TTS estimate");
+        assert!((est_fresh.p15_dbfs - (-65.0)).abs() < 0.2, "got {}", est_fresh.p15_dbfs);
+        assert_eq!(est_fresh.valid_frames, 35);
+
+        // Barge-in hardening rejects the 18:30:42 self-interrupt (0.815, 5.5 dB, 700 ms at >=8.5/10)
+        // and accepts clear intentional interrupts.
+        assert!(barge_in_accepted(0, 0, 0.70, 4.5).is_ok());
+        assert_eq!(barge_in_accepted(2, 11_200, 0.815, 5.5), Err("barge_in_holdoff_loud"));
+        assert_eq!(barge_in_accepted(2, 16_000, 0.815, 9.0), Err("barge_in_score_loud"));
+        assert_eq!(barge_in_accepted(2, 16_000, 0.95, 5.5), Err("barge_in_snr_loud"));
+        assert!(barge_in_accepted(2, 16_000, 0.95, 10.0).is_ok());
+        assert_eq!(barge_in_accepted(1, 3_000, 0.95, 10.0), Err("barge_in_holdoff"));
+        assert!(barge_in_accepted(1, 6_400, 0.88, 7.0).is_ok());
     }
 }

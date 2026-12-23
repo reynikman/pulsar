@@ -547,6 +547,8 @@ impl Controller {
             ambient.map(|a| a.p15_dbfs),
             ambient.map(|a| a.speech_band_p15_dbfs),
         );
+        let speaking_mode = if decision.effective_level_10 >= 8.5 { 2 } else { 1 };
+        self.mic.set_speaking_mode(speaking_mode);
         let id = self
             .player
             .play_speech_with_gain_db(url, decision.gain_db.unwrap_or(-60.0));
@@ -580,6 +582,7 @@ impl Controller {
 
     /// A cut-short or failed answer does not reopen the microphone, nor does a ringing timer.
     fn tts_finished(&mut self, ok: bool) {
+        self.mic.set_speaking_mode(0);
         self.clear_quiet_reply();
         self.send_tts_report(ok);
         let followup = self.followup;
@@ -636,6 +639,7 @@ impl Controller {
     }
 
     fn end_interaction(&mut self, keep_numbers: bool) {
+        self.mic.set_speaking_mode(0);
         self.clear_quiet_reply();
         self.wake_ambient = None;
         self.stop_thinking_sound();

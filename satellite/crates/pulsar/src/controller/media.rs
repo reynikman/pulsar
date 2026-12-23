@@ -7,7 +7,7 @@ use pulsar_esphome::{MediaCommand, MediaCommandRequest};
 use pulsar_media::{Channel, MusicTelemetry, PlayState, SeekMode};
 use pulsar_sendspin::SendspinEvent;
 
-use super::logic::{self, cxx_max, cxx_min};
+use super::logic::{self, Phase, cxx_max, cxx_min};
 use super::{Controller, DUCK_GAIN, Pending, SOUNDS};
 use crate::messages;
 
@@ -20,11 +20,22 @@ impl Controller {
             self.closing_earcon,
             self.thinking.is_playing(),
         );
+        // Freeze ambient estimation during active user speech (Listening), TTS (Speaking),
+        // announcements, timers, earcons, or thinking cues — NOT during silent Processing so
+        // fresh room noise can still be sampled if wake followed immediately after a prior reply.
+        let freeze_ambient = !matches!(self.phase, Phase::Idle | Phase::Processing)
+            || self.announcing
+            || self.timer_ringing
+            || self.closing_earcon
+            || self.thinking.is_playing();
+        self.mic.set_ambient_freeze(freeze_ambient);
+        if self.phase != Phase::Speaking {
+            self.mic.set_speaking_mode(0);
+        }
         if want == self.ducked {
             return;
         }
         self.ducked = want;
-        self.mic.set_ambient_freeze(want);
         self.apply_gains();
     }
 
