@@ -77,28 +77,58 @@ fn grid_step(v: f32, grid: i32, up: bool) -> f32 {
     point.clamp(0, grid) as f32 / grid as f32
 }
 
-/// Minimum hardware ALSA Master level on Station Mini 2 so wake/cancel earcons and assistant
-/// speech (`play_speech`) stay clearly audible in a living room even when music is at 10%–50%.
+/// Minimum quiet-room speech/earcon level on Station Mini 2 (55% = -23.0 dB) so wake/cancel
+/// earcons and assistant speech stay clearly audible even when music is at 10%–50%.
 pub const MINI2_EARCON_FLOOR: f32 = 0.55;
 
-/// Split a user volume `v` (0..1) into `(hw_master_vol, software_gain)`.
-/// On Station Mini 2, for `0 < v < 0.55`, hardware ALSA Master is held at `0.55` regardless of
-/// `muted` (mute is applied independently) and regular audio channels are attenuated in software
-/// by the exact softvol dB difference so earcons and speech can bypass this floor cleanly.
-pub fn mini2_volume_split(model: &Model, v: f32) -> (f32, f32) {
+/// Fixed ALSA `softvol` Master level on Station Mini 2 when `volume > 0`.
+/// Because Mini 2's hardware amp (`SPK Master Playback Volume`) is fixed at 255 (0 dB) and
+/// `Master Playback Volume` is purely software `softvol` (-51..0 dB) ahead of `dmix`, holding
+/// `Master` at 1.0 (raw 255, 0.0 dB) and applying per-channel software gains in Pulsar keeps
+/// music/Sendspin/BT/earcons at the exact same loudness while giving `SmartVolume` speech up to
+/// +20.5 dB of clean linear headroom (no ALSA Master mutations, no limiter clipping).
+pub const MINI2_HW_MASTER: f32 = 1.0;
+
+/// Compute `(hw_master_vol, music_gain, earcon_base_gain)` for logical volume `v` (0..1).
+///
+/// On Station Mini 2 (`!software_volume`):
+/// - `v <= 0.0` (or `to_raw == 0`): all gains are `0.0`.
+/// - `v > 0.0`: `hw_master_vol = MINI2_HW_MASTER` (1.0, 0 dB); `music_gain` reproduces the exact
+///   -51..0 dB `softvol` curve for `v`; `earcon_base_gain` reproduces `max(v, MINI2_EARCON_FLOOR)`.
+pub fn mini2_channel_gains(model: &Model, v: f32) -> (f32, f32, f32) {
     let v = clamp_unit(v);
     if v <= 0.0 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, 0.0);
     }
-    if model.codename == "station-mini2" && !model.software_volume && v < MINI2_EARCON_FLOOR {
+    if model.codename == "station-mini2" && !model.software_volume {
         let raw_v = to_raw(model, v);
-        let raw_floor = to_raw(model, MINI2_EARCON_FLOOR);
-        // Real ALSA softvol Master range on Station Mini 2 is -51.0..0.0 dB (0.2 dB/raw step).
-        let db = crate::speech_policy::MINI2_MASTER_DB_RANGE as f64 * (raw_v - raw_floor) as f64
-            / 255.0;
-        return (MINI2_EARCON_FLOOR, 10f64.powf(db / 20.0) as f32);
+        let music_gain = if raw_v <= 0 {
+            0.0
+        } else {
+            let db = -f64::from(crate::speech_policy::MINI2_MASTER_DB_RANGE)
+                + f64::from(crate::speech_policy::MINI2_MASTER_DB_RANGE) * raw_v as f64 / 255.0;
+            10f64.powf(db / 20.0) as f32
+        };
+        let earcon_v = v.max(MINI2_EARCON_FLOOR);
+        let raw_e = to_raw(model, earcon_v);
+        let earcon_gain = if raw_e <= 0 {
+            0.0
+        } else {
+            let db = -f64::from(crate::speech_policy::MINI2_MASTER_DB_RANGE)
+                + f64::from(crate::speech_policy::MINI2_MASTER_DB_RANGE) * raw_e as f64 / 255.0;
+            10f64.powf(db / 20.0) as f32
+        };
+        return (MINI2_HW_MASTER, music_gain, earcon_gain);
     }
-    (v, master_gain(model, v))
+    let m = master_gain(model, v);
+    let earcon = if model.software_volume { m } else { 1.0 };
+    (v, m, earcon)
+}
+
+/// Split a user volume `v` (0..1) into `(hw_master_vol, software_gain)`.
+pub fn mini2_volume_split(model: &Model, v: f32) -> (f32, f32) {
+    let (hw, music, _) = mini2_channel_gains(model, v);
+    (hw, music)
 }
 
 /// Master gain of a software-volume model (the Mini): the controller applies the volume to the
@@ -206,22 +236,34 @@ mod tests {
     }
 
     #[test]
-    fn mini2_volume_split_holds_earcon_floor_below_55_percent() {
+    fn mini2_channel_gains_hold_full_master_and_preserve_exact_db_curve() {
         let mini2 = model_from_compatible(b"yandex,station-mini2\0").unwrap();
+        assert_eq!(mini2_channel_gains(mini2, 0.0), (0.0, 0.0, 0.0));
         assert_eq!(mini2_volume_split(mini2, 0.0), (0.0, 0.0));
-        let (hw10, sw10) = mini2_volume_split(mini2, 0.10);
-        assert_eq!(hw10, MINI2_EARCON_FLOOR);
-        let expected_db = 51.0 * (to_raw(mini2, 0.10) - to_raw(mini2, 0.55)) as f64 / 255.0;
-        let expected_sw = 10f64.powf(expected_db / 20.0) as f32;
-        assert!((sw10 - expected_sw).abs() < 1e-5);
-        let (hw25, sw25) = mini2_volume_split(mini2, 0.25);
-        assert_eq!(hw25, MINI2_EARCON_FLOOR);
-        assert!(sw25 > sw10 && sw25 < 1.0);
-        assert_eq!(mini2_volume_split(mini2, 0.55), (0.55, 1.0));
-        assert_eq!(mini2_volume_split(mini2, 0.70), (0.70, 1.0));
+
+        let expected = |v: f32| {
+            let raw = to_raw(mini2, v);
+            let db = -51.0 + 51.0 * raw as f64 / 255.0;
+            10f64.powf(db / 20.0) as f32
+        };
+
+        for v in [0.05, 0.10, 0.25, 0.55, 0.70, 0.85, 1.0] {
+            let (hw, music, earcon) = mini2_channel_gains(mini2, v);
+            assert_eq!(hw, MINI2_HW_MASTER, "v={v}");
+            assert!((music - expected(v)).abs() < 1e-6, "music v={v}");
+            assert!(
+                (earcon - expected(v.max(MINI2_EARCON_FLOOR))).abs() < 1e-6,
+                "earcon v={v}"
+            );
+        }
+
+        // At 10% volume, earcon stays at 55% (-23.0 dB) while music is at 10% (-45.8 dB).
+        let (_, music10, earcon10) = mini2_channel_gains(mini2, 0.10);
+        assert!(earcon10 > music10 * 10.0);
+        assert!((20.0 * earcon10.log10() - (-23.0)).abs() < 0.2);
 
         // Other hardware-volume models are unaffected.
         let midi = model_from_compatible(b"yandex,cucumber\0").unwrap();
-        assert_eq!(mini2_volume_split(midi, 0.10), (0.10, 1.0));
+        assert_eq!(mini2_channel_gains(midi, 0.10), (0.10, 1.0, 1.0));
     }
 }

@@ -928,38 +928,121 @@ fn energy_to_dbfs(e: f32) -> f32 {
     (db * 10.0).round() / 10.0
 }
 
+/// 2nd-order Butterworth biquad (Direct Form II Transposed) used for parallel speech-band
+/// (250–3400 Hz) ambient telemetry on 16 kHz VQE_OMNI without altering STT/OWW audio.
+#[derive(Clone, Copy)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+}
+
+impl Biquad {
+    fn hpf(fc: f32, fs: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * fc / fs;
+        let cos = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 + cos) * 0.5) / a0,
+            b1: -(1.0 + cos) / a0,
+            b2: ((1.0 + cos) * 0.5) / a0,
+            a1: (-2.0 * cos) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    fn lpf(fc: f32, fs: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * fc / fs;
+        let cos = w0.cos();
+        let alpha = w0.sin() / std::f32::consts::SQRT_2;
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: ((1.0 - cos) * 0.5) / a0,
+            b1: (1.0 - cos) / a0,
+            b2: ((1.0 - cos) * 0.5) / a0,
+            a1: (-2.0 * cos) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+
 /// Rolling ambient noise tracker over VQE_OMNI 32 ms blocks (~6.1 s).
-/// Frozen while the station plays audio or runs an active voice dialog so self-sound never
-/// inflates the ambient estimate.
+/// Frozen while the station plays audio or runs an active voice dialog (plus 1.0 s reverb tail)
+/// so self-sound never inflates the ambient estimate. Tracks fullband energy and parallel
+/// 250–3400 Hz speech-band energy for diagnostics.
 pub(crate) struct AmbientNoiseTracker {
-    entries: [(u64, f32); AMBIENT_BLOCKS],
+    entries: [(u64, f32, f32); AMBIENT_BLOCKS],
     pos: usize,
     len: usize,
+    hpf: Biquad,
+    lpf: Biquad,
 }
 
 impl AmbientNoiseTracker {
     pub(crate) fn new() -> Self {
         Self {
-            entries: [(0, 0.0); AMBIENT_BLOCKS],
+            entries: [(0, 0.0, 0.0); AMBIENT_BLOCKS],
             pos: 0,
             len: 0,
+            hpf: Biquad::hpf(250.0, 16_000.0),
+            lpf: Biquad::lpf(3_400.0, 16_000.0),
         }
     }
 
     pub(crate) fn clear(&mut self) {
         self.pos = 0;
         self.len = 0;
+        self.hpf.reset();
+        self.lpf.reset();
     }
 
-    pub(crate) fn push_block(&mut self, end_sample: u64, energy: f32) {
-        self.entries[self.pos] = (end_sample, energy);
+    /// Filter a 32 ms VQE_OMNI block continuously through the 250–3400 Hz speech-band filter and
+    /// return its mean-square energy (always called to keep continuous biquad state).
+    pub(crate) fn speech_band_energy(&mut self, block: &[f32]) -> f32 {
+        if block.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0f32;
+        for &x in block {
+            let y = self.lpf.process(self.hpf.process(x));
+            sum += y * y;
+        }
+        sum / block.len() as f32
+    }
+
+    pub(crate) fn push_block(&mut self, end_sample: u64, fullband_energy: f32, speech_band_energy: f32) {
+        self.entries[self.pos] = (end_sample, fullband_energy, speech_band_energy);
         self.pos = (self.pos + 1) % AMBIENT_BLOCKS;
         if self.len < AMBIENT_BLOCKS {
             self.len += 1;
         }
     }
 
-    /// Compute p15/p50/p80 ambient noise over valid blocks ending at or before `cutoff_sample`.
+    /// Compute p15/p50/p80 fullband and p15 speech-band ambient noise over valid blocks ending
+    /// at or before `cutoff_sample`.
     pub(crate) fn estimate_before(
         &self,
         cutoff_sample: u64,
@@ -967,11 +1050,13 @@ impl AmbientNoiseTracker {
         epoch: u32,
     ) -> Option<pulsar_core::speech_policy::AmbientEstimate> {
         let mut vals = [0.0f32; AMBIENT_BLOCKS];
+        let mut sb_vals = [0.0f32; AMBIENT_BLOCKS];
         let mut n = 0usize;
         for i in 0..self.len {
-            let (s, e) = self.entries[i];
+            let (s, e, sb) = self.entries[i];
             if s <= cutoff_sample {
                 vals[n] = e;
+                sb_vals[n] = sb;
                 n += 1;
             }
         }
@@ -980,14 +1065,17 @@ impl AmbientNoiseTracker {
         }
         let slice = &mut vals[..n];
         slice.sort_unstable_by(|a, b| a.total_cmp(b));
-        let q = |p: f32| -> f32 {
+        let sb_slice = &mut sb_vals[..n];
+        sb_slice.sort_unstable_by(|a, b| a.total_cmp(b));
+        let q = |arr: &[f32], p: f32| -> f32 {
             let idx = ((n - 1) as f32 * p).round() as usize;
-            energy_to_dbfs(slice[idx.min(n - 1)])
+            energy_to_dbfs(arr[idx.min(n - 1)])
         };
         Some(pulsar_core::speech_policy::AmbientEstimate {
-            p15_dbfs: q(0.15),
-            p50_dbfs: q(0.50),
-            p80_dbfs: q(0.80),
+            p15_dbfs: q(slice, 0.15),
+            p50_dbfs: q(slice, 0.50),
+            p80_dbfs: q(slice, 0.80),
+            speech_band_p15_dbfs: q(sb_slice, 0.15),
             captured_at_ms: now_ms,
             valid_frames: n as u16,
             epoch,
@@ -1027,8 +1115,8 @@ impl LevelHistory {
         self.used = 0;
     }
 
-    /// Push VQE_OMNI samples; returns the `(end_sample, energy)` of each newly completed 32 ms block.
-    fn push(&mut self, mut samples: &[f32], mut on_block: impl FnMut(u64, f32)) {
+    /// Push VQE_OMNI samples; calls `on_block(end_sample, energy, &block)` on each completed 32 ms block.
+    fn push(&mut self, mut samples: &[f32], mut on_block: impl FnMut(u64, f32, &[f32])) {
         while !samples.is_empty() {
             let n = samples.len().min(LEVEL_SAMPLES - self.used);
             self.pending[self.used..self.used + n].copy_from_slice(&samples[..n]);
@@ -1041,7 +1129,7 @@ impl LevelHistory {
                 self.end_samples[self.pos] = self.total_samples;
                 self.pos = (self.pos + 1) % LEVEL_CHUNKS;
                 self.used = 0;
-                on_block(self.total_samples, e);
+                on_block(self.total_samples, e, &self.pending);
             }
         }
     }
@@ -1230,6 +1318,7 @@ fn processing(
     let mut spk = vec![0f32; period * nspk];
     let mut level_hist = LevelHistory::new();
     let mut ambient_tracker = AmbientNoiseTracker::new();
+    let mut ambient_unfreeze_at_sample: u64 = 0;
     let mut last_ambient_publish_ms: i64 = 0;
     let mut ana = SpectrumAnalyzer::new(model.capture_rate, period);
     if !ana.ok() {
@@ -1384,13 +1473,18 @@ fn processing(
         // Ветка A (всегда VQE_OMNI): уровень для арбитража/OWW-гейта, трекер фонового шума и OWW.
         let omni = eng.output(VQE_OMNI);
         let spk_quiet = mean_square(&spk) < AMBIENT_SPK_ACTIVE_MSQ;
-        let allow_ambient = spk_quiet && !shared.ambient_freeze.load(Relaxed);
+        let frozen_now = !spk_quiet || shared.ambient_freeze.load(Relaxed);
+        if frozen_now {
+            // 1.0 s room-reverb tail guard after station playback/dialog ends prevents self-boost.
+            ambient_unfreeze_at_sample = level_hist.total_samples.saturating_add(16_000);
+        }
         if let Some(d) = omni
             && !d.is_empty()
         {
-            level_hist.push(d, |end_s, e| {
-                if allow_ambient {
-                    ambient_tracker.push_block(end_s, e);
+            level_hist.push(d, |end_s, e, blk| {
+                let sb_e = ambient_tracker.speech_band_energy(blk);
+                if !frozen_now && end_s > ambient_unfreeze_at_sample {
+                    ambient_tracker.push_block(end_s, e, sb_e);
                 }
             });
             let now = pulsar_core::now_ms();
@@ -1746,10 +1840,10 @@ mod tests {
                 .map(|i| ((block * 17 + i * 3) % 97) as f32 / 128.0)
                 .collect();
             let before = mini3.values.map(f32::to_bits);
-            mini3.push(&samples[..256], |_, _| {});
+            mini3.push(&samples[..256], |_, _, _| {});
             assert_eq!(mini3.values.map(f32::to_bits), before);
-            mini3.push(&samples[256..], |_, _| {});
-            full.push(&samples, |_, _| {});
+            mini3.push(&samples[256..], |_, _, _| {});
+            full.push(&samples, |_, _, _| {});
             old[block % LEVEL_CHUNKS] = mean_square(&samples);
             assert_eq!(full.values.map(f32::to_bits), old.map(f32::to_bits));
             assert_eq!(mini3.values.map(f32::to_bits), old.map(f32::to_bits));
@@ -2086,17 +2180,39 @@ mod tests {
         // Real quiet speech (12 blocks at -72.3 dB over -94.2 dB) -> accepted!
         assert!(oww_window_accepted(&soft_speech).is_ok());
 
-        // AmbientNoiseTracker computes p15 excluding post-cutoff samples.
+        // AmbientNoiseTracker computes p15 excluding post-cutoff samples and attenuates 60 Hz hum
+        // in the parallel 250–3400 Hz speech-band metric.
         let mut tr = AmbientNoiseTracker::new();
         for i in 1..=60u64 {
-            tr.push_block(i * 512, p(-68.0));
+            tr.push_block(i * 512, p(-68.0), p(-70.0));
         }
         // User wake speech right after sample 60*512 must not affect pre-wake ambient estimate.
         for i in 61..=90u64 {
-            tr.push_block(i * 512, p(-40.0));
+            tr.push_block(i * 512, p(-40.0), p(-42.0));
         }
         let est = tr.estimate_before(60 * 512, 5_000, 1).expect("fresh estimate");
         assert!((est.p15_dbfs - (-68.0)).abs() < 0.2);
+        assert!((est.speech_band_p15_dbfs - (-70.0)).abs() < 0.2);
         assert_eq!(est.valid_frames, 60);
+
+        // Speech-band filter preserves 1 kHz tone (~0 dB) and suppresses 60 Hz hum (>15 dB).
+        let mut tr_f = AmbientNoiseTracker::new();
+        let make_sine = |freq: f32| -> Vec<f32> {
+            (0..2048)
+                .map(|n| (2.0 * std::f32::consts::PI * freq * n as f32 / 16_000.0).sin() * 0.1)
+                .collect()
+        };
+        let tone_1k = make_sine(1_000.0);
+        let e_1k_in = mean_square(&tone_1k[1024..]);
+        let _ = tr_f.speech_band_energy(&tone_1k[..1024]);
+        let e_1k_out = tr_f.speech_band_energy(&tone_1k[1024..]);
+        assert!(e_1k_out > e_1k_in * 0.75, "1 kHz attenuated too much: {e_1k_out} vs {e_1k_in}");
+
+        tr_f.clear();
+        let hum_60 = make_sine(60.0);
+        let e_60_in = mean_square(&hum_60[1024..]);
+        let _ = tr_f.speech_band_energy(&hum_60[..1024]);
+        let e_60_out = tr_f.speech_band_energy(&hum_60[1024..]);
+        assert!(e_60_out < e_60_in * 0.03, "60 Hz hum not suppressed: {e_60_out} vs {e_60_in}");
     }
 }

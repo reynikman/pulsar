@@ -1,40 +1,59 @@
 //! Unified policy for assistant speech response gain.
 //!
 //! Single owner of speech loudness decisions inside Pulsar: combines user trim, explicit night
-//! mode, temporary quiet-reply (whisper), and conservative ambient-noise adaptation (`SmartVolume`)
-//! without mutating persistent settings or hardware ALSA Master.
+//! mode, temporary quiet-reply (whisper), and multi-level continuous ambient-noise adaptation
+//! (`SmartVolume`) without mutating persistent settings or hardware ALSA Master.
 
 use crate::model::Model;
-use crate::volume::to_raw;
+use crate::volume::{MINI2_EARCON_FLOOR, to_raw};
 
-/// Maximum positive boost SmartVolume may apply in v0.5.0 (conservative, zero-clipping budget).
-pub const SMART_VOLUME_MAX_BOOST_DB: f32 = 3.0;
-/// Below this `p15_dbfs` ambient floor the room is considered quiet (0 dB boost).
-pub const SMART_VOLUME_QUIET_FLOOR_DBFS: f32 = -82.0;
-/// Ambient floor at which SmartVolume reaches `SMART_VOLUME_MAX_BOOST_DB`.
-pub const SMART_VOLUME_LOUD_FLOOR_DBFS: f32 = -56.0;
+/// Real ALSA softvol dB range on Station Mini 2 (`amixer contents`: -51.0..0.0 dB).
+pub const MINI2_MASTER_DB_RANGE: f32 = 51.0;
+
+/// Multi-level continuous target speech floor curve for Station Mini 2:
+/// `(ambient_p15_dbfs, target_speech_db_below_full_scale)`.
+///
+/// Anchored to live Mini 2 room measurements (`-98..-93 dBFS` silence, `-69..-66 dBFS` TV at
+/// volume ~20). Linearly interpolated in dB between breakpoints so speech smoothly tracks levels
+/// 5.5 -> 6.3 -> 7.5 -> 8.5 -> 9.2 -> 9.5 / 10 without step jitter.
+pub const SMART_VOLUME_CURVE: &[(f32, f32)] = &[
+    (-84.0, -23.0), // Quiet room (measured -98..-93 dBFS) -> ~5.5 / 10 (0 dB boost)
+    (-76.0, -18.8), // Soft background / distant talk       -> ~6.3 / 10 (+4.2 dB)
+    (-68.0, -12.8), // Medium TV vol 15-20 (-69..-66 dBFS)  -> ~7.5 / 10 (+10.2 dB)
+    (-60.0, -7.6),  // Loud TV / kitchen noise              -> ~8.5 / 10 (+15.4 dB)
+    (-52.0, -4.0),  // Very loud room                       -> ~9.2 / 10 (+19.0 dB)
+    (-46.0, -2.5),  // Extreme noise ceiling                -> ~9.5 / 10 (+20.5 dB)
+];
+
+/// Absolute ceiling for SmartVolume automatic speech target (even with positive user trim),
+/// preserving full headroom ahead of `dmix` alongside ducked music (`0.75 * 0.74 + 0.15 < 1.0`).
+pub const SMART_VOLUME_CEILING_DB: f32 = -2.5;
+
 /// Minimum valid 32 ms frames required in the ambient window before SmartVolume trusts it.
 pub const AMBIENT_MIN_VALID_FRAMES: u16 = 30;
 /// Maximum age (ms) of an ambient estimate before it is treated as stale.
 pub const AMBIENT_MAX_AGE_MS: i64 = 30_000;
 
-/// Night mode ceiling in dB (never louder than this relative to calibrated TTS).
-pub const NIGHT_CEILING_DB: f32 = -6.0;
-/// Temporary quiet-reply (whisper) ceiling in dB.
-pub const QUIET_REPLY_CEILING_DB: f32 = -12.0;
+/// Night mode relative attenuation (dB) and absolute ceiling (dB) so night replies never blast
+/// even if daytime speaker volume was left high.
+pub const NIGHT_ATTENUATION_DB: f32 = 6.0;
+pub const NIGHT_ABS_CEILING_DB: f32 = -23.0;
 
-/// Real ALSA softvol dB range on Station Mini 2 (`amixer contents`: -51.0..0.0 dB).
-pub const MINI2_MASTER_DB_RANGE: f32 = 51.0;
+/// Temporary quiet-reply (whisper) relative attenuation (dB) and absolute ceiling (dB).
+pub const QUIET_REPLY_ATTENUATION_DB: f32 = 12.0;
+pub const QUIET_REPLY_ABS_CEILING_DB: f32 = -29.0;
 
 /// Snapshot of room ambient noise measured before wake word (excluding station playback).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AmbientEstimate {
-    /// 15th percentile of 32 ms VQE_OMNI frames (dBFS): tracks steady background (TV, kitchen).
+    /// 15th percentile of fullband 32 ms VQE_OMNI frames (dBFS): tracks steady background (TV).
     pub p15_dbfs: f32,
     /// 50th percentile (median, diagnostic).
     pub p50_dbfs: f32,
     /// 80th percentile (diagnostic).
     pub p80_dbfs: f32,
+    /// Parallel 15th percentile in the 250–3400 Hz speech-masking band (dBFS, diagnostic).
+    pub speech_band_p15_dbfs: f32,
     /// Monotonic capture timestamp (ms).
     pub captured_at_ms: i64,
     /// Number of valid (unfrozen) frames contributing to this estimate.
@@ -58,7 +77,7 @@ impl AmbientEstimate {
 pub struct SpeechPolicyInput {
     /// Persistent user trim (`assist_gain_db`, -12..+12 dB).
     pub user_trim_db: i32,
-    /// Explicit night mode switch (no SmartVolume boost, ceiling `NIGHT_CEILING_DB`).
+    /// Explicit night mode switch (no SmartVolume boost, capped by night ceiling).
     pub night_mode: bool,
     /// Temporary one-shot quiet reply (whisper); never persisted, never stacks with night mode.
     pub quiet_reply: bool,
@@ -88,11 +107,16 @@ pub enum SpeechReason {
 /// Resolved per-utterance gain decision.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpeechDecision {
-    /// Effective digital gain in dB for `play_speech` (`None` = silent / muted).
+    /// Relative digital gain in dB passed to `play_speech_with_gain_db` (applied on top of
+    /// `earcon_gain` in a single multiply before the limiter). `None` = silent / muted.
     pub gain_db: Option<f32>,
-    /// Unclamped SmartVolume boost requested by the ambient floor (for diagnostics).
+    /// Absolute target speech level relative to full scale (dB, `-51..0`, informational).
+    pub effective_db: f32,
+    /// Human-readable equivalent speaker level on a 0..10 scale (informational).
+    pub effective_level_10: f32,
+    /// Unclamped SmartVolume boost requested over the base speech floor (for diagnostics).
     pub requested_boost_db: f32,
-    /// Actual SmartVolume boost applied after mode & headroom constraints.
+    /// Actual SmartVolume boost applied after mode & ceiling constraints.
     pub applied_boost_db: f32,
     pub reason: SpeechReason,
 }
@@ -105,12 +129,9 @@ pub fn decision_linear_gain(d: SpeechDecision) -> f32 {
     }
 }
 
-/// Compute the Master ALSA attenuation (<= 0 dB) for a model at hardware volume `hw_vol`.
-pub fn master_db(model: &Model, hw_vol: f32) -> f32 {
-    if model.software_volume {
-        return 0.0;
-    }
-    let raw = to_raw(model, hw_vol);
+/// Compute the Master ALSA attenuation (`<= 0 dB`) for a model at logical volume `vol`.
+pub fn master_db(model: &Model, vol: f32) -> f32 {
+    let raw = to_raw(model, vol);
     let range = if model.codename == "station-mini2" {
         MINI2_MASTER_DB_RANGE
     } else {
@@ -119,39 +140,98 @@ pub fn master_db(model: &Model, hw_vol: f32) -> f32 {
     -range + range * (raw as f32) / 255.0
 }
 
+/// Piecewise-linear interpolation of `SMART_VOLUME_CURVE` in dB with endpoint saturation.
+pub fn smart_volume_target_db(ambient_p15_dbfs: f32) -> f32 {
+    let curve = SMART_VOLUME_CURVE;
+    if !ambient_p15_dbfs.is_finite() || ambient_p15_dbfs <= curve[0].0 {
+        return curve[0].1;
+    }
+    let last = curve[curve.len() - 1];
+    if ambient_p15_dbfs >= last.0 {
+        return last.1;
+    }
+    for w in curve.windows(2) {
+        let (x0, y0) = w[0];
+        let (x1, y1) = w[1];
+        if ambient_p15_dbfs <= x1 {
+            let t = (ambient_p15_dbfs - x0) / (x1 - x0);
+            return y0 + t * (y1 - y0);
+        }
+    }
+    last.1
+}
+
+/// Convert an absolute Mini 2 dB level (`-51..0`) to approximate equivalent `0..10` volume level.
+fn db_to_level_10(model: &Model, db: f32) -> f32 {
+    let range = if model.codename == "station-mini2" {
+        MINI2_MASTER_DB_RANGE
+    } else {
+        60.0
+    };
+    let frac = ((db + range) / range).clamp(0.0, 1.0);
+    (frac * 100.0).round() / 10.0
+}
+
+fn round1(v: f32) -> f32 {
+    (v * 10.0).round() / 10.0
+}
+
 /// Decide the speech gain for one TTS utterance.
 ///
 /// Guarantees:
 /// - `muted || volume <= 0.0` => always silent.
-/// - `quiet_reply` => `min(user_trim, -12 dB)`, SmartVolume boost = 0, never stacks with night.
-/// - `night_mode` => `min(user_trim, -6 dB)`, SmartVolume boost = 0.
-/// - Otherwise `user_trim + applied_boost`, clamped to `[-12, +12]` and capped so
-///   `master_db(hw_vol) + target_db <= -1.0 dB` (no runaway boost at 95-100% volume).
+/// - On Mini 2 (`Master = 1.0`), `earcon_gain` holds `base_db = master_db(max(v, 0.55))`.
+///   `gain_db` is the exact relative offset `effective_db - base_db` so `pcm_out` computes
+///   `10^(base_db/20) * 10^((effective_db - base_db)/20) = 10^(effective_db/20) <= 1.0` in a
+///   single float multiplication before the limiter — zero compression, zero clipping.
+/// - `quiet_reply` => `min(manual_db, min(base_db - 12 dB, -29 dB))`, SmartVolume OFF, never
+///   stacks with night mode.
+/// - `night_mode` => `min(manual_db, min(base_db - 6 dB, -23 dB))`, SmartVolume OFF.
+/// - Otherwise `effective_db = max(manual_db, min(SMART_VOLUME_CEILING_DB, target_db + user_trim))`
+///   clamped to `[-51, 0]`, so an already loud manual volume is never unnecessarily boosted.
 pub fn decide_speech_gain(model: &Model, input: &SpeechPolicyInput) -> SpeechDecision {
     if input.muted || input.volume <= 0.0 {
         return SpeechDecision {
             gain_db: None,
+            effective_db: -MINI2_MASTER_DB_RANGE,
+            effective_level_10: 0.0,
             requested_boost_db: 0.0,
             applied_boost_db: 0.0,
             reason: SpeechReason::Silent,
         };
     }
 
-    let user_trim = (input.user_trim_db as f32).clamp(-12.0, 12.0);
-
-    // Compute diagnostic requested boost even if suppressed by night/quiet/disabled.
-    let requested_boost_db = match input.ambient {
-        Some(est) if est.is_fresh(input.now_ms, input.ambient_epoch) => {
-            let span = SMART_VOLUME_LOUD_FLOOR_DBFS - SMART_VOLUME_QUIET_FLOOR_DBFS;
-            let t = ((est.p15_dbfs - SMART_VOLUME_QUIET_FLOOR_DBFS) / span).clamp(0.0, 1.0);
-            (t * SMART_VOLUME_MAX_BOOST_DB * 10.0).round() / 10.0
-        }
-        _ => 0.0,
+    let is_mini2 = model.codename == "station-mini2" && !model.software_volume;
+    let range = if is_mini2 {
+        MINI2_MASTER_DB_RANGE
+    } else {
+        60.0
     };
+    let base_vol = if is_mini2 {
+        input.volume.max(MINI2_EARCON_FLOOR)
+    } else {
+        input.volume
+    };
+    let base_db = master_db(model, base_vol);
+    let user_trim = (input.user_trim_db as f32).clamp(-12.0, 12.0);
+    let manual_db = (base_db + user_trim).clamp(-range, 0.0);
+
+    // Compute diagnostic requested boost over base_db even if suppressed by night/quiet/disabled.
+    let fresh_target_db = input
+        .ambient
+        .filter(|est| est.is_fresh(input.now_ms, input.ambient_epoch))
+        .map(|est| smart_volume_target_db(est.p15_dbfs));
+    let requested_boost_db = fresh_target_db
+        .map(|t| round1((t - base_db).max(0.0)))
+        .unwrap_or(0.0);
 
     if input.quiet_reply {
+        let cap = (base_db - QUIET_REPLY_ATTENUATION_DB).min(QUIET_REPLY_ABS_CEILING_DB);
+        let eff = manual_db.min(cap).clamp(-range, 0.0);
         return SpeechDecision {
-            gain_db: Some(user_trim.min(QUIET_REPLY_CEILING_DB)),
+            gain_db: Some(round1(eff - base_db)),
+            effective_db: round1(eff),
+            effective_level_10: db_to_level_10(model, eff),
             requested_boost_db,
             applied_boost_db: 0.0,
             reason: SpeechReason::QuietReply,
@@ -159,38 +239,45 @@ pub fn decide_speech_gain(model: &Model, input: &SpeechPolicyInput) -> SpeechDec
     }
 
     if input.night_mode {
+        let cap = (base_db - NIGHT_ATTENUATION_DB).min(NIGHT_ABS_CEILING_DB);
+        let eff = manual_db.min(cap).clamp(-range, 0.0);
         return SpeechDecision {
-            gain_db: Some(user_trim.min(NIGHT_CEILING_DB)),
+            gain_db: Some(round1(eff - base_db)),
+            effective_db: round1(eff),
+            effective_level_10: db_to_level_10(model, eff),
             requested_boost_db,
             applied_boost_db: 0.0,
             reason: SpeechReason::NightMode,
         };
     }
 
-    let (hw_vol, _) = crate::volume::mini2_volume_split(model, input.volume);
-    let m_db = master_db(model, hw_vol);
-    // Physical output ceiling: keep total master + positive speech boost <= -1.0 dB.
-    let headroom_for_boost = (-1.0 - (m_db + user_trim)).max(0.0);
-
-    let applied_boost_db = if input.smart_volume && requested_boost_db > 0.0 {
-        requested_boost_db
-            .min(SMART_VOLUME_MAX_BOOST_DB)
-            .min(headroom_for_boost)
-            .min((12.0 - user_trim).max(0.0))
+    let (eff, applied_boost_db, reason) = if input.smart_volume {
+        if let Some(target_db) = fresh_target_db {
+            // Non-Mini2 models without full-headroom Master still cap at +3 dB.
+            let smart_db = if is_mini2 {
+                (target_db + user_trim).min(SMART_VOLUME_CEILING_DB)
+            } else {
+                (base_db + user_trim + (target_db - base_db).clamp(0.0, 3.0)).min(-1.0)
+            };
+            let eff = manual_db.max(smart_db).clamp(-range, 0.0);
+            let boost = round1((eff - manual_db).max(0.0));
+            let reason = if boost > 0.0 {
+                SpeechReason::SmartVolume
+            } else {
+                SpeechReason::BaseTrim
+            };
+            (eff, boost, reason)
+        } else {
+            (manual_db, 0.0, SpeechReason::BaseTrim)
+        }
     } else {
-        0.0
-    };
-    let applied_boost_db = (applied_boost_db * 10.0).round() / 10.0;
-
-    let final_db = (user_trim + applied_boost_db).clamp(-12.0, 12.0);
-    let reason = if applied_boost_db > 0.0 {
-        SpeechReason::SmartVolume
-    } else {
-        SpeechReason::BaseTrim
+        (manual_db, 0.0, SpeechReason::BaseTrim)
     };
 
     SpeechDecision {
-        gain_db: Some(final_db),
+        gain_db: Some(round1(eff - base_db)),
+        effective_db: round1(eff),
+        effective_level_10: db_to_level_10(model, eff),
         requested_boost_db,
         applied_boost_db,
         reason,
@@ -206,11 +293,12 @@ mod tests {
         model_from_compatible(b"yandex,station-mini2\0").unwrap()
     }
 
-    fn loud_tv_ambient(now_ms: i64) -> AmbientEstimate {
+    fn ambient_at(p15: f32, now_ms: i64) -> AmbientEstimate {
         AmbientEstimate {
-            p15_dbfs: -66.0,
-            p50_dbfs: -62.0,
-            p80_dbfs: -58.0,
+            p15_dbfs: p15,
+            p50_dbfs: p15 + 3.0,
+            p80_dbfs: p15 + 6.0,
+            speech_band_p15_dbfs: p15 - 2.0,
             captured_at_ms: now_ms - 500,
             valid_frames: 120,
             epoch: 1,
@@ -227,7 +315,7 @@ mod tests {
             smart_volume: true,
             muted: true,
             volume: 0.5,
-            ambient: Some(loud_tv_ambient(10_000)),
+            ambient: Some(ambient_at(-66.0, 10_000)),
             now_ms: 10_000,
             ambient_epoch: 1,
         };
@@ -243,28 +331,33 @@ mod tests {
     }
 
     #[test]
-    fn night_mode_blocks_smart_volume_and_caps_at_minus_6() {
+    fn night_mode_blocks_smart_volume_and_caps_both_low_and_high_volume() {
         let m = mini2();
-        let inp = SpeechPolicyInput {
+        let inp_low = SpeechPolicyInput {
             user_trim_db: 2,
             night_mode: true,
             quiet_reply: false,
             smart_volume: true,
             muted: false,
-            volume: 0.5,
-            ambient: Some(loud_tv_ambient(10_000)),
+            volume: 0.1,
+            ambient: Some(ambient_at(-60.0, 10_000)),
             now_ms: 10_000,
             ambient_epoch: 1,
         };
-        let d = decide_speech_gain(m, &inp);
+        let d = decide_speech_gain(m, &inp_low);
         assert_eq!(d.gain_db, Some(-6.0));
+        assert_eq!(d.effective_db, -29.0);
         assert_eq!(d.applied_boost_db, 0.0);
-        assert!(d.requested_boost_db > 0.0);
         assert_eq!(d.reason, SpeechReason::NightMode);
+
+        // Even if volume was left at 1.0 (0 dB), night mode enforces absolute cap -23 dB.
+        let d_hi = decide_speech_gain(m, &SpeechPolicyInput { volume: 1.0, ..inp_low });
+        assert!(d_hi.effective_db <= NIGHT_ABS_CEILING_DB);
+        assert_eq!(d_hi.applied_boost_db, 0.0);
     }
 
     #[test]
-    fn quiet_reply_does_not_stack_with_night_mode() {
+    fn quiet_reply_overrides_night_and_guarantees_quiet_ceiling_at_high_volume() {
         let m = mini2();
         let inp = SpeechPolicyInput {
             user_trim_db: 0,
@@ -272,53 +365,89 @@ mod tests {
             quiet_reply: true,
             smart_volume: true,
             muted: false,
-            volume: 0.5,
-            ambient: Some(loud_tv_ambient(10_000)),
+            volume: 0.1,
+            ambient: Some(ambient_at(-60.0, 10_000)),
             now_ms: 10_000,
             ambient_epoch: 1,
         };
         let d = decide_speech_gain(m, &inp);
         assert_eq!(d.gain_db, Some(-12.0));
+        assert_eq!(d.effective_db, -35.0);
         assert_eq!(d.applied_boost_db, 0.0);
         assert_eq!(d.reason, SpeechReason::QuietReply);
+
+        let d_hi = decide_speech_gain(m, &SpeechPolicyInput { volume: 1.0, ..inp });
+        assert!(d_hi.effective_db <= QUIET_REPLY_ABS_CEILING_DB);
     }
 
     #[test]
-    fn smart_volume_boosts_on_tv_noise_and_stays_zero_in_silence() {
+    fn smart_volume_multi_level_curve_cuts_through_tv_without_clipping() {
         let m = mini2();
-        let quiet_est = AmbientEstimate {
-            p15_dbfs: -92.0,
-            p50_dbfs: -90.0,
-            p80_dbfs: -88.0,
-            captured_at_ms: 9_500,
-            valid_frames: 150,
-            epoch: 1,
-        };
-        let inp_quiet = SpeechPolicyInput {
+        let base_inp = SpeechPolicyInput {
             user_trim_db: 0,
             night_mode: false,
             quiet_reply: false,
             smart_volume: true,
             muted: false,
-            volume: 0.1,
-            ambient: Some(quiet_est),
+            volume: 0.1, // base_db = -23.0 dB (55%)
+            ambient: Some(ambient_at(-95.0, 10_000)),
             now_ms: 10_000,
             ambient_epoch: 1,
         };
-        let dq = decide_speech_gain(m, &inp_quiet);
+
+        // Quiet room (-95 dBFS): 0 dB boost, stays at -23.0 dB (~5.5/10).
+        let dq = decide_speech_gain(m, &base_inp);
         assert_eq!(dq.gain_db, Some(0.0));
-        assert_eq!(dq.applied_boost_db, 0.0);
+        assert_eq!(dq.effective_db, -23.0);
         assert_eq!(dq.reason, SpeechReason::BaseTrim);
 
-        let inp_tv = SpeechPolicyInput {
-            ambient: Some(loud_tv_ambient(10_000)),
-            ..inp_quiet
-        };
-        let dtv = decide_speech_gain(m, &inp_tv);
-        // (-66 + 82) / 26 * 3.0 = 1.846 -> 1.8 dB
-        assert_eq!(dtv.gain_db, Some(1.8));
-        assert_eq!(dtv.applied_boost_db, 1.8);
+        // Medium TV (-67.1 dBFS, live room measurement): ~+10.8 dB -> ~-12.2 dB (~7.6/10).
+        let dtv = decide_speech_gain(
+            m,
+            &SpeechPolicyInput {
+                ambient: Some(ambient_at(-67.1, 10_000)),
+                ..base_inp
+            },
+        );
         assert_eq!(dtv.reason, SpeechReason::SmartVolume);
+        assert!(dtv.applied_boost_db >= 10.0 && dtv.applied_boost_db <= 11.5, "{dtv:?}");
+        assert!(dtv.effective_level_10 >= 7.5 && dtv.effective_level_10 <= 7.8, "{dtv:?}");
+
+        // Loud TV (-60 dBFS): ~+15.4 dB -> -7.6 dB (~8.5/10).
+        let dloud = decide_speech_gain(
+            m,
+            &SpeechPolicyInput {
+                ambient: Some(ambient_at(-60.0, 10_000)),
+                ..base_inp
+            },
+        );
+        assert_eq!(dloud.effective_db, -7.6);
+        assert_eq!(dloud.applied_boost_db, 15.4);
+
+        // Extreme noise (-40 dBFS) + positive trim (+6 dB): SmartVolume stays capped at -2.5 dB.
+        let dmax = decide_speech_gain(
+            m,
+            &SpeechPolicyInput {
+                user_trim_db: 6,
+                ambient: Some(ambient_at(-40.0, 10_000)),
+                ..base_inp
+            },
+        );
+        assert_eq!(dmax.effective_db, SMART_VOLUME_CEILING_DB);
+
+        // When user already set speaker to 8/10 (-10.2 dB) and TV only needs 7.5/10 (-12.8 dB),
+        // SmartVolume adds 0 dB (target floor, never stacks on top of already-loud volume).
+        let dalready_loud = decide_speech_gain(
+            m,
+            &SpeechPolicyInput {
+                volume: 0.80,
+                ambient: Some(ambient_at(-68.0, 10_000)),
+                ..base_inp
+            },
+        );
+        assert_eq!(dalready_loud.applied_boost_db, 0.0);
+        assert_eq!(dalready_loud.gain_db, Some(0.0));
+        assert_eq!(dalready_loud.reason, SpeechReason::BaseTrim);
     }
 
     #[test]
@@ -326,7 +455,7 @@ mod tests {
         let m = mini2();
         let stale = AmbientEstimate {
             captured_at_ms: 1_000,
-            ..loud_tv_ambient(50_000)
+            ..ambient_at(-60.0, 50_000)
         };
         let inp = SpeechPolicyInput {
             user_trim_db: 0,
@@ -344,7 +473,7 @@ mod tests {
         assert_eq!(d.gain_db, Some(0.0));
 
         let wrong_epoch = SpeechPolicyInput {
-            ambient: Some(loud_tv_ambient(50_000)),
+            ambient: Some(ambient_at(-60.0, 50_000)),
             ambient_epoch: 2,
             ..inp
         };
@@ -352,21 +481,31 @@ mod tests {
     }
 
     #[test]
-    fn full_volume_caps_smart_boost_at_physical_headroom() {
+    fn pcm_gain_never_exceeds_unity_across_all_volumes() {
         let m = mini2();
-        let inp = SpeechPolicyInput {
-            user_trim_db: 0,
-            night_mode: false,
-            quiet_reply: false,
-            smart_volume: true,
-            muted: false,
-            volume: 1.0, // master_db = 0.0 dB => headroom = 0
-            ambient: Some(loud_tv_ambient(10_000)),
-            now_ms: 10_000,
-            ambient_epoch: 1,
-        };
-        let d = decide_speech_gain(m, &inp);
-        assert_eq!(d.applied_boost_db, 0.0);
-        assert_eq!(d.gain_db, Some(0.0));
+        for v in [0.05, 0.10, 0.55, 0.80, 1.0] {
+            let (_, _, earcon_gain) = crate::volume::mini2_channel_gains(m, v);
+            for amb in [-95.0, -76.0, -68.0, -60.0, -45.0] {
+                let d = decide_speech_gain(
+                    m,
+                    &SpeechPolicyInput {
+                        user_trim_db: 0,
+                        night_mode: false,
+                        quiet_reply: false,
+                        smart_volume: true,
+                        muted: false,
+                        volume: v,
+                        ambient: Some(ambient_at(amb, 10_000)),
+                        now_ms: 10_000,
+                        ambient_epoch: 1,
+                    },
+                );
+                let pcm_gain = earcon_gain * decision_linear_gain(d);
+                assert!(
+                    pcm_gain <= 1.001,
+                    "v={v} amb={amb} pcm_gain={pcm_gain} decision={d:?}"
+                );
+            }
+        }
     }
 }

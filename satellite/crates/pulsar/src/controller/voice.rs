@@ -534,8 +534,10 @@ impl Controller {
         };
         let decision = pulsar_core::speech_policy::decide_speech_gain(self.model, &policy_in);
         info!(
-            "speech policy: reason={:?} gain={:?} dB (trim={} dB, req_boost={:.1} dB, applied_boost={:.1} dB, night={}, quiet={}, ambient_p15={:?})",
+            "speech policy: reason={:?} eff={:.1} dB (lvl={:.1}/10) rel={:?} dB (trim={} dB, req_boost={:.1} dB, applied_boost={:.1} dB, night={}, quiet={}, ambient_p15={:?}, speech_band_p15={:?})",
             decision.reason,
+            decision.effective_db,
+            decision.effective_level_10,
             decision.gain_db,
             self.st.assist_gain_db,
             decision.requested_boost_db,
@@ -543,6 +545,7 @@ impl Controller {
             self.st.night_mode,
             self.quiet_reply,
             ambient.map(|a| a.p15_dbfs),
+            ambient.map(|a| a.speech_band_p15_dbfs),
         );
         let id = self
             .player

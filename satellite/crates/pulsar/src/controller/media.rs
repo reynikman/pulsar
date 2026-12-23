@@ -32,7 +32,8 @@ impl Controller {
     /// mute also zeroes the software gains of both playback channels and Sendspin. On models
     /// without a usable ALSA master (the Mini) this is also where the master volume is applied.
     pub(super) fn apply_gains(&self) {
-        let (_, eff_gain) = pulsar_core::volume::mini2_volume_split(self.model, self.st.volume);
+        let (_, eff_gain, earcon_base) =
+            pulsar_core::volume::mini2_channel_gains(self.model, self.st.volume);
         let silent = self.st.muted || self.st.volume <= 0.0;
         let music = if silent {
             0.0
@@ -40,13 +41,7 @@ impl Controller {
             eff_gain * if self.ducked { DUCK_GAIN } else { 1.0 }
         };
         let announce = if silent { 0.0 } else { eff_gain };
-        let earcon = if silent {
-            0.0
-        } else if self.model.software_volume {
-            eff_gain
-        } else {
-            1.0
-        };
+        let earcon = if silent { 0.0 } else { earcon_base };
         self.player.set_channel_gain(Channel::Music, music);
         self.player.set_channel_gain(Channel::Announce, announce);
         self.player.set_earcon_gain(earcon);

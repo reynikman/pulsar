@@ -477,12 +477,19 @@ impl Controller {
         if !mixer.available() {
             warn!("{}", messages::mixer_unavailable(language()));
         }
+        let mixer_vol = if model.codename == "station-mini2" && !model.software_volume {
+            // Master softvol is held at 1.0 (full headroom) on Mini 2, so never derive initial
+            // logical volume from Master if state.conf is absent/corrupted.
+            0.30
+        } else {
+            mixer.volume()
+        };
         let (volume, migrated) = logic::initial_volume(
             st.has_volume,
             st.volume,
             st.volume_legacy,
             st.legacy_on_stock,
-            mixer.volume(),
+            mixer_vol,
             |v| pulsar_core::volume::from_legacy(model, v),
         );
         st.volume = volume;
@@ -499,9 +506,10 @@ impl Controller {
             );
             changed = true;
         }
-        let (hw_vol, eff_gain) = pulsar_core::volume::mini2_volume_split(model, st.volume);
-        mixer.set_volume(hw_vol);
-        mixer.set_muted(st.muted);
+        let (hw_vol, eff_gain, _) = pulsar_core::volume::mini2_channel_gains(model, st.volume);
+        // Keep Master muted while services initialize; apply_gains() arms all PCM gains before
+        // we unmute Master to full headroom below.
+        mixer.set_muted(true);
         if !st.led_case_color.is_empty() {
             // After the volume: the write covers it too.
             let listed = case_colors.contains(&st.led_case_color);
@@ -768,7 +776,9 @@ impl Controller {
         );
         c.timers.set_repeating(Tk::AmbientPublish, 15_000, 15_000);
         c.update_detection();
-        c.apply_gains(); // a saved mute
+        c.apply_gains(); // arm all per-channel software gains before raising Master headroom
+        c.mixer.set_volume(hw_vol);
+        c.mixer.set_muted(c.st.muted);
         c.on_bt(BtEvent::Changed { connection: None });
         c.update_ui();
         c.clock.play(ClockShot::Boot);
