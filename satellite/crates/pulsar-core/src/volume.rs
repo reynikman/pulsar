@@ -93,7 +93,9 @@ pub fn mini2_volume_split(model: &Model, v: f32) -> (f32, f32) {
     if model.codename == "station-mini2" && !model.software_volume && v < MINI2_EARCON_FLOOR {
         let raw_v = to_raw(model, v);
         let raw_floor = to_raw(model, MINI2_EARCON_FLOOR);
-        let db = 60.0 * (raw_v - raw_floor) as f64 / 255.0;
+        // Real ALSA softvol Master range on Station Mini 2 is -51.0..0.0 dB (0.2 dB/raw step).
+        let db = crate::speech_policy::MINI2_MASTER_DB_RANGE as f64 * (raw_v - raw_floor) as f64
+            / 255.0;
         return (MINI2_EARCON_FLOOR, 10f64.powf(db / 20.0) as f32);
     }
     (v, master_gain(model, v))
@@ -209,7 +211,7 @@ mod tests {
         assert_eq!(mini2_volume_split(mini2, 0.0), (0.0, 0.0));
         let (hw10, sw10) = mini2_volume_split(mini2, 0.10);
         assert_eq!(hw10, MINI2_EARCON_FLOOR);
-        let expected_db = 60.0 * (to_raw(mini2, 0.10) - to_raw(mini2, 0.55)) as f64 / 255.0;
+        let expected_db = 51.0 * (to_raw(mini2, 0.10) - to_raw(mini2, 0.55)) as f64 / 255.0;
         let expected_sw = 10f64.powf(expected_db / 20.0) as f32;
         assert!((sw10 - expected_sw).abs() < 1e-5);
         let (hw25, sw25) = mini2_volume_split(mini2, 0.25);

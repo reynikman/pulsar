@@ -500,6 +500,14 @@ impl Controller {
         self.arm_watchdog();
     }
 
+    fn clear_quiet_reply(&mut self) {
+        if self.quiet_reply {
+            self.quiet_reply = false;
+            self.api
+                .publish_switch(pulsar_esphome::SwitchId::QuietReply, false);
+        }
+    }
+
     fn play_tts(&mut self) {
         if self.tts_played || self.tts_url.is_empty() {
             return;
@@ -512,7 +520,33 @@ impl Controller {
         self.update_ui();
         let url = self.tts_url.clone();
         let dialog = self.dialog;
-        let id = self.player.play_speech(url);
+        let ambient = self.wake_ambient.or_else(|| self.mic.ambient_estimate());
+        let policy_in = pulsar_core::speech_policy::SpeechPolicyInput {
+            user_trim_db: self.st.assist_gain_db,
+            night_mode: self.st.night_mode,
+            quiet_reply: self.quiet_reply,
+            smart_volume: self.st.smart_volume,
+            muted: self.st.muted,
+            volume: self.st.volume,
+            ambient,
+            now_ms: now_ms(),
+            ambient_epoch: self.mic.ambient_epoch(),
+        };
+        let decision = pulsar_core::speech_policy::decide_speech_gain(self.model, &policy_in);
+        info!(
+            "speech policy: reason={:?} gain={:?} dB (trim={} dB, req_boost={:.1} dB, applied_boost={:.1} dB, night={}, quiet={}, ambient_p15={:?})",
+            decision.reason,
+            decision.gain_db,
+            self.st.assist_gain_db,
+            decision.requested_boost_db,
+            decision.applied_boost_db,
+            self.st.night_mode,
+            self.quiet_reply,
+            ambient.map(|a| a.p15_dbfs),
+        );
+        let id = self
+            .player
+            .play_speech_with_gain_db(url, decision.gain_db.unwrap_or(-60.0));
         self.pending.insert(id, Pending::Tts { dialog });
     }
 
@@ -543,6 +577,7 @@ impl Controller {
 
     /// A cut-short or failed answer does not reopen the microphone, nor does a ringing timer.
     fn tts_finished(&mut self, ok: bool) {
+        self.clear_quiet_reply();
         self.send_tts_report(ok);
         let followup = self.followup;
         if self.dialog_from_domovoy
@@ -598,6 +633,8 @@ impl Controller {
     }
 
     fn end_interaction(&mut self, keep_numbers: bool) {
+        self.clear_quiet_reply();
+        self.wake_ambient = None;
         self.stop_thinking_sound();
         self.timers.cancel(Tk::FollowupWait);
         // The dialog may end before its run does (answer cut short, cancel, timeout): stop the

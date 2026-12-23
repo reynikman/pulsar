@@ -48,7 +48,8 @@ const PRIME_BYTES: usize = ms_bytes(200);
 /// lost ~60 ms of the samples written next (Midi, measured).
 const LOW_PERIODS: usize = 2;
 /// The reader stops taking from the socket above this, so decoding waits for the output.
-const FEED_MAX_BYTES: usize = ms_bytes(1000);
+/// 2.5 s absorbs LLM/TTS sentence synthesis jitter without increasing start-of-play PRIME_BYTES.
+const FEED_MAX_BYTES: usize = ms_bytes(2500);
 /// Silence written after the last sample; the item has played out once snd_pcm_delay() reports
 /// the pad played too. On the Midi the delay reads ~70 ms short of what is still to be heard, so
 /// closing at the last sample's delay cut the end of every answer.
@@ -106,9 +107,10 @@ impl FeedState {
 }
 
 // 5 мс на плавное снижение перед пиком следующего блока. Оба канала идут с одной
-// огибающей. Запас в 1 дБ до полной шкалы оставляем только при усилении.
+// огибающей. Потолок −2.6 dBFS (~0.741) гарантирует отсутствие клиппинга в dmix даже при
+// одновременном воспроизведении с приглушённой музыкой (0.741 + 0.15 = 0.891 < 1.0).
 const BLOCK: usize = RATE as usize / 200;
-const CEILING: f32 = 29204.0;
+const CEILING: f32 = 24300.0;
 
 #[derive(Default)]
 struct Limiter {

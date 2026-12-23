@@ -85,6 +85,9 @@ impl Controller {
         api.publish_switch(SwitchId::NearestAnswers, self.st.nearest_answers);
         api.publish_switch(SwitchId::VoiceIndication, self.st.voice_indication);
         api.publish_switch(SwitchId::WakeSound, self.st.wake_sound);
+        api.publish_switch(SwitchId::SmartVolume, self.st.smart_volume);
+        api.publish_switch(SwitchId::NightMode, self.st.night_mode);
+        api.publish_switch(SwitchId::QuietReply, self.quiet_reply);
         self.publish_update();
         let api = &self.api;
         api.publish_binary_sensor(BinarySensorId::HwMicMute, self.hw_mic_muted);
@@ -129,6 +132,9 @@ impl Controller {
         api.publish_light(&self.st.light);
         if self.last_lux_published >= 0.0 {
             api.publish_sensor(SensorId::Illuminance, self.last_lux_published);
+        }
+        if self.last_ambient_published.is_finite() {
+            api.publish_sensor(SensorId::AmbientNoise, self.last_ambient_published);
         }
     }
 
@@ -214,6 +220,14 @@ impl Controller {
                 self.clock.set_voice_indication(state);
             }
             SwitchId::Bluetooth => return self.set_bluetooth(state),
+            SwitchId::SmartVolume => self.st.smart_volume = state,
+            SwitchId::NightMode => self.st.night_mode = state,
+            SwitchId::QuietReply => {
+                // One-shot per-utterance quiet reply (whisper): never persisted to state.conf.
+                self.quiet_reply = state;
+                self.api.publish_switch(id, state);
+                return;
+            }
         }
         self.api.publish_switch(id, state);
         self.persist();

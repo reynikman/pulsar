@@ -24,6 +24,7 @@ impl Controller {
             return;
         }
         self.ducked = want;
+        self.mic.set_ambient_freeze(want);
         self.apply_gains();
     }
 

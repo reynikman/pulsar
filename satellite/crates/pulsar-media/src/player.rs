@@ -1664,6 +1664,18 @@ impl PlayerHandle {
         )
     }
 
+    /// Play assistant TTS with a fixed per-utterance gain snapshot (dB).
+    /// Isolates the playing response from late HA automations or subsequent dialog changes.
+    pub fn play_speech_with_gain_db(&self, url: String, db: f32) -> PlayId {
+        let gain = 10.0_f32.powf(db / 20.0);
+        self.play_with_gain(
+            Channel::Announce,
+            vec![url],
+            Some(Arc::new(AtomicU32::new(gain.to_bits()))),
+            true,
+        )
+    }
+
     fn play_with_gain(
         &self,
         ch: Channel,

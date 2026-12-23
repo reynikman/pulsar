@@ -111,6 +111,8 @@ enum Tk {
     SpeechNumber,
     /// Периодический опрос слышимой позиции канала Music (15 с) для диагностического сенсора HA.
     MusicTelemetry,
+    /// Периодическая публикация диагностического сенсора фонового шума (15 с).
+    AmbientPublish,
 }
 
 /// What a `play()` was for: the C++ completion callback and the values it captured.
@@ -278,6 +280,12 @@ pub struct Controller {
     boot_id: String,
     music_status_seq: u64,
     music_status_json: String,
+    /// One-shot quiet reply flag (whisper): never persisted to disk, cleared after TTS finishes.
+    quiet_reply: bool,
+    /// Pre-wake room ambient noise estimate frozen for the current voice dialog.
+    wake_ambient: Option<pulsar_core::speech_policy::AmbientEstimate>,
+    /// Last published ambient_noise sensor value (dBFS), NaN = not published yet.
+    last_ambient_published: f32,
 }
 
 fn read_line(path: &str) -> String {
@@ -743,6 +751,9 @@ impl Controller {
             },
             music_status_seq: 0,
             music_status_json: String::new(),
+            quiet_reply: false,
+            wake_ambient: None,
+            last_ambient_published: f32::NAN,
         };
         // The rest of the C++ start(), in its order: every call below only queues commands to
         // the services, which run once `run` is awaited.
@@ -755,6 +766,7 @@ impl Controller {
             UPDATE_FIRST_CHECK_MS,
             UPDATE_CHECK_PERIOD_MS,
         );
+        c.timers.set_repeating(Tk::AmbientPublish, 15_000, 15_000);
         c.update_detection();
         c.apply_gains(); // a saved mute
         c.on_bt(BtEvent::Changed { connection: None });
@@ -883,6 +895,16 @@ impl Controller {
                     self.timers.set(Tk::MusicTelemetry, 15_000);
                 }
             }
+            Tk::AmbientPublish => {
+                if let Some(est) = self.mic.ambient_estimate() {
+                    let prev = self.last_ambient_published;
+                    if !prev.is_finite() || (est.p15_dbfs - prev).abs() >= 1.5 {
+                        self.last_ambient_published = est.p15_dbfs;
+                        self.api
+                            .publish_sensor(pulsar_esphome::SensorId::AmbientNoise, est.p15_dbfs);
+                    }
+                }
+            }
         }
     }
 
@@ -953,9 +975,11 @@ impl Controller {
             FrontendEvent::Wake {
                 phrase,
                 level_db,
+                ambient,
                 preroll,
                 ..
             } => {
+                self.wake_ambient = ambient;
                 self.on_wake(&phrase, level_db, preroll);
                 // After on_wake has switched streaming on where the wake word starts a request.
                 self.mic.wake_handled();

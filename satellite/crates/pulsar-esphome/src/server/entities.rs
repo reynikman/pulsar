@@ -67,6 +67,10 @@ pub(super) mod key {
     pub const SELECT_WAKE_ENGINE: u32 = 48;
     pub const TEXT_MUSIC_STATUS: u32 = 49;
     pub const ACTION_MEDIA_SEEK: u32 = 50;
+    pub const SW_SMART_VOLUME: u32 = 51;
+    pub const SW_NIGHT_MODE: u32 = 52;
+    pub const SW_QUIET_REPLY: u32 = 53;
+    pub const SENSOR_AMBIENT_NOISE: u32 = 54;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -147,10 +151,14 @@ pub(super) struct Cache {
     sw_voice_indication: BoolState,
     sw_wake_sound: BoolState,
     sw_bluetooth: BoolState,
+    sw_smart_volume: BoolState,
+    sw_night_mode: BoolState,
+    sw_quiet_reply: BoolState,
     bs_hw_mute: BoolState,
     update: UpdateState,
     update_has: bool,
     lux: FloatState,
+    ambient_noise: FloatState,
     clock_bri: FloatState,
     clock_scroll: FloatState,
     led_speed: FloatState,
@@ -193,10 +201,14 @@ impl Cache {
             sw_voice_indication: BoolState::default(),
             sw_wake_sound: BoolState::default(),
             sw_bluetooth: BoolState::default(),
+            sw_smart_volume: BoolState::default(),
+            sw_night_mode: BoolState::default(),
+            sw_quiet_reply: BoolState::default(),
             bs_hw_mute: BoolState::default(),
             update: UpdateState::default(),
             update_has: false,
             lux: FloatState::default(),
+            ambient_noise: FloatState::default(),
             clock_bri: FloatState::default(),
             clock_scroll: FloatState::default(),
             led_speed: FloatState::default(),
@@ -307,7 +319,10 @@ impl Server {
             | SwitchId::AutoUpdate
             | SwitchId::NearestAnswers
             | SwitchId::VoiceIndication
-            | SwitchId::WakeSound => true,
+            | SwitchId::WakeSound
+            | SwitchId::SmartVolume
+            | SwitchId::NightMode
+            | SwitchId::QuietReply => true,
             SwitchId::Bluetooth => self.cfg.bluetooth,
         }
     }
@@ -423,6 +438,27 @@ impl Server {
                 None,
             ));
         }
+        out.push(switch(
+            "smart_volume",
+            key::SW_SMART_VOLUME,
+            "Smart volume",
+            "mdi:volume-vibrate",
+            cfg,
+        ));
+        out.push(switch(
+            "night_mode",
+            key::SW_NIGHT_MODE,
+            "Night mode",
+            "mdi:weather-night",
+            cfg,
+        ));
+        out.push(switch(
+            "quiet_reply",
+            key::SW_QUIET_REPLY,
+            "Quiet reply",
+            "mdi:volume-low",
+            cfg,
+        ));
         let number = |oid, key, name, icon, (min, max, step): (f32, f32, f32), unit| {
             let mut w = Writer::new();
             entity_head(&mut w, oid, key, name);
@@ -584,6 +620,21 @@ impl Server {
             w.i32(7, 0, false);
             w.str(9, "illuminance", false);
             w.u32(10, STATE_CLASS_MEASUREMENT, false);
+            out.push((msg::LIST_SENSOR, w));
+        }
+        {
+            let mut w = Writer::new();
+            entity_head(
+                &mut w,
+                "ambient_noise",
+                key::SENSOR_AMBIENT_NOISE,
+                "Ambient noise",
+            );
+            w.str(5, "mdi:waveform", false);
+            w.str(6, "dB", false);
+            w.i32(7, 1, false);
+            w.u32(10, STATE_CLASS_MEASUREMENT, false);
+            w.u32(12, ENTITY_CATEGORY_DIAGNOSTIC, false);
             out.push((msg::LIST_SENSOR, w));
         }
         if self.cfg.has_clock {
@@ -946,6 +997,12 @@ impl Server {
             c.bs_hw_mute,
         );
         let colon_blink = c.sw_clock_colon_blink;
+        let (smart_vol, night_mode, quiet_reply, ambient_noise) = (
+            c.sw_smart_volume,
+            c.sw_night_mode,
+            c.sw_quiet_reply,
+            c.ambient_noise,
+        );
         let (lux, bri, scroll, speed) = (c.lux, c.clock_bri, c.clock_scroll, c.led_speed);
         self.send_media(to);
         self.send_bool(msg::SWITCH_STATE, key::SW_MICROPHONES, mic, to);
@@ -973,6 +1030,9 @@ impl Server {
         if self.cfg.bluetooth {
             self.send_bool(msg::SWITCH_STATE, key::SW_BLUETOOTH, bt, to);
         }
+        self.send_bool(msg::SWITCH_STATE, key::SW_SMART_VOLUME, smart_vol, to);
+        self.send_bool(msg::SWITCH_STATE, key::SW_NIGHT_MODE, night_mode, to);
+        self.send_bool(msg::SWITCH_STATE, key::SW_QUIET_REPLY, quiet_reply, to);
         self.send_update(to);
         if self.cfg.has_hw_mic_mute {
             self.send_bool(msg::BINARY_SENSOR_STATE, key::BS_HW_MIC_MUTE, hw, to);
@@ -980,6 +1040,12 @@ impl Server {
         if has_lux {
             self.send_float(msg::SENSOR_STATE, key::SENSOR_LUX, lux, to);
         }
+        self.send_float(
+            msg::SENSOR_STATE,
+            key::SENSOR_AMBIENT_NOISE,
+            ambient_noise,
+            to,
+        );
         if has_clock {
             self.send_float(msg::NUMBER_STATE, key::NUMBER_CLOCK_BRI, bri, to);
         }
@@ -1183,6 +1249,9 @@ impl Server {
                     }
                     SwitchId::WakeSound => (&mut c.sw_wake_sound, key::SW_WAKE_SOUND),
                     SwitchId::Bluetooth => (&mut c.sw_bluetooth, key::SW_BLUETOOTH),
+                    SwitchId::SmartVolume => (&mut c.sw_smart_volume, key::SW_SMART_VOLUME),
+                    SwitchId::NightMode => (&mut c.sw_night_mode, key::SW_NIGHT_MODE),
+                    SwitchId::QuietReply => (&mut c.sw_quiet_reply, key::SW_QUIET_REPLY),
                 };
                 *s = BoolState { has: true, v };
                 let s = *s;
@@ -1208,6 +1277,13 @@ impl Server {
                 let s = c.lux;
                 if on && has_lux {
                     self.send_float(msg::SENSOR_STATE, key::SENSOR_LUX, s, None);
+                }
+            }
+            Publish::Sensor(SensorId::AmbientNoise, v) => {
+                c.ambient_noise = FloatState { has: true, v };
+                let s = c.ambient_noise;
+                if on {
+                    self.send_float(msg::SENSOR_STATE, key::SENSOR_AMBIENT_NOISE, s, None);
                 }
             }
             Publish::Number(id, v) => {

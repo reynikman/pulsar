@@ -14,6 +14,7 @@ mod logger;
 mod messages;
 pub mod model;
 pub mod net;
+pub mod speech_policy;
 #[allow(unsafe_code)]
 mod sys;
 pub mod sysfs;

@@ -60,8 +60,6 @@ pub struct Oww {
     /// Score of the last completed frame, and the best one since the last read.
     pub last_score: f32,
     pub max_score: f32,
-    /// One utterance crosses the threshold on several 80 ms frames; suppress the repeats.
-    last_fire: Option<std::time::Instant>,
 }
 
 /// True when the folder holds the graphs `load` opens: the engine can then be offered in HA.
@@ -150,7 +148,6 @@ impl Oww {
             error: None,
             last_score: 0.0,
             max_score: 0.0,
-            last_fire: None,
         };
         oww.reset();
         Ok(oww)
@@ -164,7 +161,6 @@ impl Oww {
         self.mels.clear();
         self.feats.clear();
         self.consec_hits = 0;
-        self.last_fire = None;
         // Warm the queues so the first frames are not scored against silence padding.
         for _ in 0..MEL_FRAMES {
             // One mel frame is 32 values; a wider vector would make the embedding window the
@@ -178,12 +174,23 @@ impl Oww {
 
     /// Push 16 kHz mono audio; returns the score when the word fires.
     pub fn push(&mut self, audio: &[f32]) -> Option<f32> {
+        self.push_timed(audio, audio.len() as u64).map(|(s, _)| s)
+    }
+
+    /// Push 16 kHz mono audio whose last sample has index `batch_end_sample` (16 kHz stream clock).
+    /// Returns `(score, exact_chunk_end_sample)` for the latest qualifying step; wake cooldown is
+    /// enforced by the caller strictly *after* acoustic gating accepts the candidate.
+    pub fn push_timed(&mut self, audio: &[f32], batch_end_sample: u64) -> Option<(f32, u64)> {
+        let prev_pending = self.pending.len() as u64;
         self.pending.extend_from_slice(audio);
+        let batch_start_sample = batch_end_sample.saturating_sub(audio.len() as u64);
+        let mut cursor_end = batch_start_sample.saturating_sub(prev_pending);
         let mut hit = None;
         while self.pending.len() >= CHUNK {
             let chunk: Vec<f32> = self.pending.drain(..CHUNK).collect();
+            cursor_end = cursor_end.saturating_add(CHUNK as u64);
             if let Some(score) = self.step(&chunk) {
-                hit = Some(score);
+                hit = Some((score, cursor_end));
             }
         }
         hit
@@ -244,15 +251,9 @@ impl Oww {
         if self.consec_hits < self.patience {
             return Ok(None);
         }
-        // One phrase, one wake: 1.5 s is longer than any tail of the same utterance and shorter
-        // than saying the word twice on purpose.
-        if let Some(at) = self.last_fire
-            && at.elapsed() < std::time::Duration::from_millis(1500)
-        {
-            return Ok(None);
-        }
+        // Cooldown is applied by the frontend only after the acoustic gate accepts this candidate,
+        // so a rejected room click can never mask a real wake word right after it.
         self.consec_hits = 0;
-        self.last_fire = Some(std::time::Instant::now());
         Ok(Some(score))
     }
 

@@ -288,12 +288,19 @@ pub enum SwitchId {
     ClockColonBlink = 10,
     /// Разрешает входящий A2DP; не отражает видимость окна сопряжения (`ApiConfig::bluetooth`).
     Bluetooth = 11,
+    /// Адаптивная громкость ответов по фоновому шуму окружения (внутри безопасного цифрового бюджета).
+    SmartVolume = 12,
+    /// Явный ночной режим ответов (потолок -6 дБ, SmartVolume отключён).
+    NightMode = 13,
+    /// Временный тихий ответ на одну реплику (шёпот, не сохраняется на диск, автосброс после ответа).
+    QuietReply = 14,
 }
 
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SensorId {
     Illuminance = 1,
+    AmbientNoise = 2,
 }
 
 #[repr(u32)]

@@ -43,6 +43,22 @@ const OWW_HARD_FLOOR_DB: f32 = -77.0;
 const OWW_CLEAR_SPEECH_DB: f32 = -55.0;
 /// Required margin above the local ambient floor in [-77, -55) dB (blocks AEC music leak & hum).
 const OWW_MIN_SNR_DB: f32 = 4.0;
+/// Quiet room threshold below which an OWW candidate must show sustained speech energy.
+const OWW_QUIET_FLOOR_DB: f32 = -82.0;
+/// Minimum number of active 32 ms blocks (> floor + 8 dB and > hard floor) in a quiet room (128 ms).
+const OWW_QUIET_MIN_ACTIVE_BLOCKS: usize = 4;
+/// Maximum energy share allowed in a single 32 ms block (rejects short impulsive room clicks).
+const OWW_MAX_IMPULSE_RATIO: f32 = 0.68;
+/// Wake cooldown in 16 kHz samples (1500 ms), enforced strictly *after* acoustic gate acceptance.
+const OWW_ACCEPTED_COOLDOWN_SAMPLES: u64 = 24_000;
+/// Short dedup for logging rejected OWW repeats of the same burst (350 ms @ 16 kHz).
+const OWW_REJECT_DEDUP_SAMPLES: u64 = 5_600;
+/// Rolling ambient noise window: 192 × 32 ms = 6.14 s of VQE_OMNI blocks.
+const AMBIENT_BLOCKS: usize = 192;
+/// Pre-wake guard interval (1.0 s @ 16 kHz) excluded from ambient floor so the user's voice does not bias it.
+const AMBIENT_PRE_WAKE_GUARD_SAMPLES: u64 = 16_000;
+/// Speaker reference threshold (-45 dBFS mean square): freeze ambient tracking when station plays audio.
+const AMBIENT_SPK_ACTIVE_MSQ: f32 = 3.16e-5;
 /// Samples of one level window block: 32 ms at 16 kHz.
 const LEVEL_SAMPLES: usize = 512;
 /// Pre-roll ring: 1.024 s at 16 kHz (32 chunks of 32 ms, 64 of 16 ms on the Mini 3 and Mini),
@@ -71,6 +87,8 @@ pub enum FrontendEvent {
         epoch: VoiceEpoch,
         phrase: String,
         level_db: f32,
+        /// Room ambient noise snapshot captured prior to the wake word (excluding station playback).
+        ambient: Option<pulsar_core::speech_policy::AmbientEstimate>,
         /// 16 кГц моно от точки хита спотера (`spotter_get_unhandled_nbytes`, сдвиг
         /// [`FrontendHandle::set_command_offset`]) до конца подтверждающего чанка, старые первыми;
         /// пусто без якоря или при сдвиге дальше подтверждения. События `Audio` после него
@@ -290,15 +308,48 @@ impl FrontendHandle {
         s.tap_on.store(tap.is_some(), Relaxed);
         *t = tap;
     }
+
+    /// Freeze ambient noise estimation while the station is actively interacting / playing TTS.
+    pub fn set_ambient_freeze(&self, freeze: bool) {
+        self.inner.shared.ambient_freeze.store(freeze, Relaxed);
+    }
+
+    /// Latest room ambient noise estimate (for diagnostics and non-wake triggers).
+    pub fn ambient_estimate(&self) -> Option<pulsar_core::speech_policy::AmbientEstimate> {
+        *lock(&self.inner.shared.ambient)
+    }
+
+    /// Current ambient tracker epoch (invalidated on mic mute / voice epoch change).
+    pub fn ambient_epoch(&self) -> u32 {
+        self.inner.shared.ambient_epoch.load(Relaxed)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Message sent from the audio processing loop to the OpenWakeWord worker thread.
+struct OwwMsg {
+    seq: u32,
+    discontinuity_id: u32,
+    end_sample: u64,
+    pcm: Vec<f32>,
+}
+
+/// Candidate wake word reported by the OpenWakeWord worker thread, bound to its capture position.
+#[derive(Clone, Debug)]
+struct OwwCandidate {
+    seq: u32,
+    discontinuity_id: u32,
+    end_sample: u64,
+    score: f32,
+    phrase: String,
+}
+
 /// Written by the handle, read by the threads (and the counters the other way round).
-/// A hit from the detector together with the detection generation it was heard under.
-type OwwHit = Arc<Mutex<Option<(u32, String)>>>;
+/// A candidate from the detector together with its generation and exact stream sample anchor.
+type OwwHit = Arc<Mutex<Option<OwwCandidate>>>;
 
 struct Shared {
     running: AtomicBool,
@@ -319,6 +370,12 @@ struct Shared {
     /// Bumped whenever `detect` or `oww_on` changes: a hit computed under the previous state is
     /// stale (it was heard while muted, or with the engine off) and must not become a Wake.
     oww_gen: AtomicU32,
+    /// Freeze ambient noise tracking during active voice dialog / announcements / timers.
+    ambient_freeze: AtomicBool,
+    /// Bumped on voice epoch / mute transitions to invalidate stale ambient estimates.
+    ambient_epoch: AtomicU32,
+    /// Latest periodic room ambient noise snapshot.
+    ambient: Mutex<Option<pulsar_core::speech_policy::AmbientEstimate>>,
     pending_model: Mutex<Option<(ModelId, PathBuf)>>,
     next_model: AtomicU64,
     tap_on: AtomicBool,
@@ -335,6 +392,9 @@ impl Shared {
             running: AtomicBool::new(false),
             oww_on: AtomicBool::new(false),
             oww_gen: AtomicU32::new(0),
+            ambient_freeze: AtomicBool::new(false),
+            ambient_epoch: AtomicU32::new(1),
+            ambient: Mutex::new(None),
             stop_lock: Mutex::new(()),
             stop_cv: Condvar::new(),
             voice_epoch: AtomicU32::new(u32::from(!voice_enabled)),
@@ -805,6 +865,7 @@ pub(crate) fn wake_floor_db(h: &[f32; LEVEL_CHUNKS]) -> f32 {
     (db * 10.0).round() / 10.0
 }
 
+#[cfg(test)]
 pub(crate) fn oww_level_accepted(level_db: f32, floor_db: f32) -> bool {
     if level_db < OWW_HARD_FLOOR_DB {
         return false;
@@ -815,7 +876,45 @@ pub(crate) fn oww_level_accepted(level_db: f32, floor_db: f32) -> bool {
     (level_db - floor_db) >= OWW_MIN_SNR_DB
 }
 
+/// Full acoustic gate over the candidate's 47-block window: rejects silence, steady hum,
+/// single-block impulsive clicks, and ultra-short room bursts in quiet rooms without blocking
+/// continuous speech or noisy TV barge-in.
+pub(crate) fn oww_window_accepted(h: &[f32; LEVEL_CHUNKS]) -> Result<(f32, f32), &'static str> {
+    let level_db = wake_level_db(h);
+    let floor_db = wake_floor_db(h);
+    if level_db < OWW_HARD_FLOOR_DB {
+        return Err("quiet");
+    }
+    let mut sum_e = 0.0f64;
+    let mut max_e = 0.0f64;
+    for &v in h {
+        let e = f64::from(v.max(0.0));
+        sum_e += e;
+        if e > max_e {
+            max_e = e;
+        }
+    }
+    if sum_e > 0.0 && (max_e / sum_e) as f32 > OWW_MAX_IMPULSE_RATIO {
+        return Err("impulse");
+    }
+    if level_db < OWW_CLEAR_SPEECH_DB && (level_db - floor_db) < OWW_MIN_SNR_DB {
+        return Err("low_snr");
+    }
+    if floor_db < OWW_QUIET_FLOOR_DB {
+        let active_thresh_db = (floor_db + 8.0).max(OWW_HARD_FLOOR_DB);
+        let active_thresh_e = 10f32.powf(active_thresh_db / 10.0);
+        let active_blocks = h.iter().filter(|&&e| e >= active_thresh_e).count();
+        if active_blocks < OWW_QUIET_MIN_ACTIVE_BLOCKS {
+            return Err("short_burst");
+        }
+    }
+    Ok((level_db, floor_db))
+}
+
 fn mean_square(d: &[f32]) -> f32 {
+    if d.is_empty() {
+        return 0.0;
+    }
     let mut sq = 0.0f64;
     for &v in d {
         // `sq += (double)d[i] * d[i]`: fused on the stations (clang -ffp-contract=on).
@@ -824,38 +923,153 @@ fn mean_square(d: &[f32]) -> f32 {
     (sq / d.len() as f64) as f32
 }
 
+fn energy_to_dbfs(e: f32) -> f32 {
+    let db = (10.0 * (e + 1e-10).log10()).clamp(-100.0, 0.0);
+    (db * 10.0).round() / 10.0
+}
+
+/// Rolling ambient noise tracker over VQE_OMNI 32 ms blocks (~6.1 s).
+/// Frozen while the station plays audio or runs an active voice dialog so self-sound never
+/// inflates the ambient estimate.
+pub(crate) struct AmbientNoiseTracker {
+    entries: [(u64, f32); AMBIENT_BLOCKS],
+    pos: usize,
+    len: usize,
+}
+
+impl AmbientNoiseTracker {
+    pub(crate) fn new() -> Self {
+        Self {
+            entries: [(0, 0.0); AMBIENT_BLOCKS],
+            pos: 0,
+            len: 0,
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pos = 0;
+        self.len = 0;
+    }
+
+    pub(crate) fn push_block(&mut self, end_sample: u64, energy: f32) {
+        self.entries[self.pos] = (end_sample, energy);
+        self.pos = (self.pos + 1) % AMBIENT_BLOCKS;
+        if self.len < AMBIENT_BLOCKS {
+            self.len += 1;
+        }
+    }
+
+    /// Compute p15/p50/p80 ambient noise over valid blocks ending at or before `cutoff_sample`.
+    pub(crate) fn estimate_before(
+        &self,
+        cutoff_sample: u64,
+        now_ms: i64,
+        epoch: u32,
+    ) -> Option<pulsar_core::speech_policy::AmbientEstimate> {
+        let mut vals = [0.0f32; AMBIENT_BLOCKS];
+        let mut n = 0usize;
+        for i in 0..self.len {
+            let (s, e) = self.entries[i];
+            if s <= cutoff_sample {
+                vals[n] = e;
+                n += 1;
+            }
+        }
+        if n < usize::from(pulsar_core::speech_policy::AMBIENT_MIN_VALID_FRAMES) {
+            return None;
+        }
+        let slice = &mut vals[..n];
+        slice.sort_unstable_by(|a, b| a.total_cmp(b));
+        let q = |p: f32| -> f32 {
+            let idx = ((n - 1) as f32 * p).round() as usize;
+            energy_to_dbfs(slice[idx.min(n - 1)])
+        };
+        Some(pulsar_core::speech_policy::AmbientEstimate {
+            p15_dbfs: q(0.15),
+            p50_dbfs: q(0.50),
+            p80_dbfs: q(0.80),
+            captured_at_ms: now_ms,
+            valid_frames: n as u16,
+            epoch,
+        })
+    }
+}
+
 /// Mean squares of the last LEVEL_CHUNKS blocks of LEVEL_SAMPLES samples, whatever the VQE
 /// chunk: the Mini 3's and Mini's VQE give 16 ms chunks, the window stays 47 × 32 ms on every
-/// model.
+/// model. Tracks exact stream sample end positions so asynchronous OWW hits are gated against
+/// their actual capture window rather than later audio.
 struct LevelHistory {
     values: [f32; LEVEL_CHUNKS],
+    end_samples: [u64; LEVEL_CHUNKS],
     pos: usize,
     pending: [f32; LEVEL_SAMPLES],
     used: usize,
+    total_samples: u64,
 }
 
 impl LevelHistory {
     fn new() -> Self {
         Self {
             values: [0.0; LEVEL_CHUNKS],
+            end_samples: [0; LEVEL_CHUNKS],
             pos: 0,
             pending: [0.0; LEVEL_SAMPLES],
             used: 0,
+            total_samples: 0,
         }
     }
 
-    fn push(&mut self, mut samples: &[f32]) {
+    fn clear(&mut self) {
+        self.values.fill(0.0);
+        self.end_samples.fill(0);
+        self.pos = 0;
+        self.used = 0;
+    }
+
+    /// Push VQE_OMNI samples; returns the `(end_sample, energy)` of each newly completed 32 ms block.
+    fn push(&mut self, mut samples: &[f32], mut on_block: impl FnMut(u64, f32)) {
         while !samples.is_empty() {
             let n = samples.len().min(LEVEL_SAMPLES - self.used);
             self.pending[self.used..self.used + n].copy_from_slice(&samples[..n]);
             self.used += n;
+            self.total_samples = self.total_samples.saturating_add(n as u64);
             samples = &samples[n..];
             if self.used == LEVEL_SAMPLES {
-                self.values[self.pos] = mean_square(&self.pending);
+                let e = mean_square(&self.pending);
+                self.values[self.pos] = e;
+                self.end_samples[self.pos] = self.total_samples;
                 self.pos = (self.pos + 1) % LEVEL_CHUNKS;
                 self.used = 0;
+                on_block(self.total_samples, e);
             }
         }
+    }
+
+    /// Extract the energy window ending at or before `target_end_sample` (falls back to current
+    /// values if every block is already newer, e.g. under extreme backlog).
+    fn window_at(&self, target_end_sample: u64) -> [f32; LEVEL_CHUNKS] {
+        let mut out = [0.0f32; LEVEL_CHUNKS];
+        let mut count = 0usize;
+        let mut min_e = f32::MAX;
+        for i in 0..LEVEL_CHUNKS {
+            if self.end_samples[i] > 0 && self.end_samples[i] <= target_end_sample {
+                let e = self.values[i];
+                out[count] = e;
+                if e < min_e {
+                    min_e = e;
+                }
+                count += 1;
+            }
+        }
+        if count < LEVEL_TOP {
+            return self.values;
+        }
+        // Pad any missing future-excluded slots with the observed minimum energy so floor/top stay unbiased.
+        for slot in &mut out[count..] {
+            *slot = min_e;
+        }
+        out
     }
 
     /// Миллисекунд от самого нового сэмпла назад до конца речи (`speech_end_chunks` считает
@@ -1015,6 +1229,8 @@ fn processing(
     let mut mics = vec![0f32; period * mic_ch.len()];
     let mut spk = vec![0f32; period * nspk];
     let mut level_hist = LevelHistory::new();
+    let mut ambient_tracker = AmbientNoiseTracker::new();
+    let mut last_ambient_publish_ms: i64 = 0;
     let mut ana = SpectrumAnalyzer::new(model.capture_rate, period);
     if !ana.ok() {
         warn!("{}", msg::music_layout_unsupported(language()));
@@ -1045,33 +1261,44 @@ fn processing(
     // frames"). A hit arrives as a phrase in `oww_hit` and is turned into a Wake here, where the
     // pre-roll ring lives.
     let mut oww_hit: Option<OwwHit> = None;
-    let mut oww_tx: Option<SyncSender<(u32, Vec<f32>)>> = None;
+    let mut oww_tx: Option<SyncSender<OwwMsg>> = None;
     let mut oww_dropped: u64 = 0;
+    let mut oww_discontinuity_id: u32 = 0;
+    let mut last_accepted_wake_sample: Option<u64> = None;
+    let mut last_rejected_log_sample: Option<u64> = None;
     if let Some(owwm) = oww.take() {
         let name = owwm.name.clone();
-        let hit = Arc::new(Mutex::new(None::<(u32, String)>));
-        let (txq, rxq) = sync_channel::<(u32, Vec<f32>)>(8);
+        let hit = Arc::new(Mutex::new(None::<OwwCandidate>));
+        let (txq, rxq) = sync_channel::<OwwMsg>(8);
         let slot = hit.clone();
         match std::thread::Builder::new()
             .name("oww".into())
             .spawn(move || {
                 let mut o = owwm;
                 let mut last_seq: Option<u32> = None;
-                while let Ok((seq, chunk)) = rxq.recv() {
-                    // A generation change means mute or an engine switch: the buffer still holds
-                    // audio from before it, and scoring that would fire on the wrong phrase.
-                    if last_seq != Some(seq) {
+                let mut last_disc: Option<u32> = None;
+                while let Ok(msg) = rxq.recv() {
+                    // Reset context on mute/engine switch OR dropped PCM discontinuity so the
+                    // detector never stitches non-contiguous audio across a gap.
+                    if last_seq != Some(msg.seq) || last_disc != Some(msg.discontinuity_id) {
                         o.reset();
-                        last_seq = Some(seq);
+                        last_seq = Some(msg.seq);
+                        last_disc = Some(msg.discontinuity_id);
                     }
-                    if let Some(score) = o.push(&chunk) {
+                    if let Some((score, hit_end_sample)) = o.push_timed(&msg.pcm, msg.end_sample) {
                         info!(
                             "oww: score={score:.3} (max={:.3}, thr={:.2}) '{}'",
                             o.max_score, o.threshold, o.name
                         );
                         let mut g = lock(&slot);
                         if g.is_none() {
-                            *g = Some((seq, o.name.clone()));
+                            *g = Some(OwwCandidate {
+                                seq: msg.seq,
+                                discontinuity_id: msg.discontinuity_id,
+                                end_sample: hit_end_sample,
+                                score,
+                                phrase: o.name.clone(),
+                            });
                         }
                     }
                     if let Some(e) = o.error.take() {
@@ -1135,9 +1362,10 @@ fn processing(
             let _ = tx.send(FrontendEvent::Music(mf));
         }
         if ring.start_epoch(epoch) {
-            level_hist.values.fill(0.0);
-            level_hist.pos = 0;
-            level_hist.used = 0;
+            level_hist.clear();
+            ambient_tracker.clear();
+            shared.ambient_epoch.fetch_add(1, Relaxed);
+            *lock(&shared.ambient) = None;
         }
         if voice_on {
             update_spotter_epoch(&mut spotter_epoch, epoch, tx, || eng.restart_spotters());
@@ -1153,13 +1381,25 @@ fn processing(
             continue;
         }
 
-        // Ветка A (всегда VQE_OMNI): уровень для арбитража/OWW-гейта и детектор openWakeWord
-        // не зависят от выбора канала речи для HA (omni vs bnr).
+        // Ветка A (всегда VQE_OMNI): уровень для арбитража/OWW-гейта, трекер фонового шума и OWW.
         let omni = eng.output(VQE_OMNI);
+        let spk_quiet = mean_square(&spk) < AMBIENT_SPK_ACTIVE_MSQ;
+        let allow_ambient = spk_quiet && !shared.ambient_freeze.load(Relaxed);
         if let Some(d) = omni
             && !d.is_empty()
         {
-            level_hist.push(d);
+            level_hist.push(d, |end_s, e| {
+                if allow_ambient {
+                    ambient_tracker.push_block(end_s, e);
+                }
+            });
+            let now = pulsar_core::now_ms();
+            if now - last_ambient_publish_ms >= 500 {
+                last_ambient_publish_ms = now;
+                let a_epoch = shared.ambient_epoch.load(Relaxed);
+                let est = ambient_tracker.estimate_before(level_hist.total_samples, now, a_epoch);
+                *lock(&shared.ambient) = est;
+            }
         }
 
         // Смена усиления очищает кольцо: в пре-ролле одной команды уровень не скачет.
@@ -1174,21 +1414,23 @@ fn processing(
             && let Some(q) = oww_tx.as_ref()
             && shared.oww_on.load(Relaxed)
         {
-            // the chunk carries the generation it was captured under, so a hit computed
-            // after a mute or an engine switch can be told apart from a live one.
             let seq = shared.oww_gen.load(Relaxed);
-            // try_send, never block: a full queue means the detector is behind, and the
-            // audio path matters more than the discarded 80 ms.
-            // The mel graph wants PCM16-scale samples, not the VQE's [-1, 1].
-            // Apply mic_gain_db (clamped to [-1, 1]) so quiet/music-ducked speech (-55 dBFS raw)
-            // reaches the classifier's trained dynamic range (-30..-10 dBFS).
             let pcm: Vec<f32> = d
                 .iter()
                 .map(|&v| f32::from(to_s16((v * gain).clamp(-1.0, 1.0))))
                 .collect();
-            match q.try_send((seq, pcm)) {
+            let msg = OwwMsg {
+                seq,
+                discontinuity_id: oww_discontinuity_id,
+                end_sample: level_hist.total_samples,
+                pcm,
+            };
+            match q.try_send(msg) {
                 Ok(()) => {}
-                Err(std::sync::mpsc::TrySendError::Full(_)) => oww_dropped += 1,
+                Err(std::sync::mpsc::TrySendError::Full(_)) => {
+                    oww_dropped += 1;
+                    oww_discontinuity_id = oww_discontinuity_id.wrapping_add(1);
+                }
                 Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
             }
         }
@@ -1240,40 +1482,66 @@ fn processing(
         // The slot is taken unconditionally: a hit from before a mute or an engine switch is
         // dropped here instead of firing on the first frame after the state changes.
         if let Some(slot) = oww_hit.as_ref()
-            && let Some((seq, phrase)) = lock(slot).take()
-            && seq == shared.oww_gen.load(Relaxed)
+            && let Some(cand) = lock(slot).take()
+            && cand.seq == shared.oww_gen.load(Relaxed)
+            && cand.discontinuity_id == oww_discontinuity_id
             && shared.accepts_voice(epoch)
             && shared.oww_on.load(Relaxed)
         {
-            let level_db = wake_level_db(&level_hist.values);
-            let floor_db = wake_floor_db(&level_hist.values);
-            let snr_db = level_db - floor_db;
-            if !oww_level_accepted(level_db, floor_db) {
-                info!(
-                    "oww: '{phrase}' ignored (quiet: {level_db:.1} dB, floor {floor_db:.1} dB, snr {snr_db:.1} dB)"
-                );
-            } else {
-                let speech_end = level_hist.speech_end_ms();
-                let offset_ms = shared.command_offset_ms.load(Relaxed);
-                // OWW fires ~200-350 ms after the end of the wake word; 320 ms preserves the first
-                // word when the user speaks right after "Домовой" without pausing, while staying
-                // well below the 1024 ms ring so pre-duck audio does not confuse HA Silero VAD.
-                const OWW_PREROLL_MS: usize = 320;
-                let default_after = (OWW_PREROLL_MS * SAMPLES_PER_MS).min(ring.stored());
-                let n = preroll_samples(Some(default_after), offset_ms, ring.stored());
-                let preroll = ring.tail(n);
-                info!(
-                    "oww: '{phrase}' fired preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB dropped={oww_dropped}",
-                    n / SAMPLES_PER_MS,
-                    Opt(speech_end)
-                );
-                shared.wake_pending.fetch_add(1, Relaxed);
-                let _ = tx.send(FrontendEvent::Wake {
-                    epoch,
-                    phrase,
-                    level_db,
-                    preroll,
-                });
+            let in_accepted_cooldown = last_accepted_wake_sample.is_some_and(|prev| {
+                cand.end_sample.saturating_sub(prev) < OWW_ACCEPTED_COOLDOWN_SAMPLES
+            });
+            if !in_accepted_cooldown {
+                let win = level_hist.window_at(cand.end_sample);
+                match oww_window_accepted(&win) {
+                    Err(reason) => {
+                        let dup_reject = last_rejected_log_sample.is_some_and(|prev| {
+                            cand.end_sample.saturating_sub(prev) < OWW_REJECT_DEDUP_SAMPLES
+                        });
+                        if !dup_reject {
+                            last_rejected_log_sample = Some(cand.end_sample);
+                            let level_db = wake_level_db(&win);
+                            let floor_db = wake_floor_db(&win);
+                            let snr_db = level_db - floor_db;
+                            info!(
+                                "oww: '{}' ignored ({reason}: score={:.3} level={level_db:.1} dB floor={floor_db:.1} dB snr={snr_db:.1} dB)",
+                                cand.phrase, cand.score
+                            );
+                        }
+                    }
+                    Ok((level_db, floor_db)) => {
+                        last_accepted_wake_sample = Some(cand.end_sample);
+                        let speech_end = level_hist.speech_end_ms();
+                        let offset_ms = shared.command_offset_ms.load(Relaxed);
+                        const OWW_PREROLL_MS: usize = 320;
+                        let default_after = (OWW_PREROLL_MS * SAMPLES_PER_MS).min(ring.stored());
+                        let n = preroll_samples(Some(default_after), offset_ms, ring.stored());
+                        let preroll = ring.tail(n);
+                        let now = pulsar_core::now_ms();
+                        let a_epoch = shared.ambient_epoch.load(Relaxed);
+                        let pre_wake_cutoff =
+                            cand.end_sample.saturating_sub(AMBIENT_PRE_WAKE_GUARD_SAMPLES);
+                        let ambient = ambient_tracker
+                            .estimate_before(pre_wake_cutoff, now, a_epoch)
+                            .or_else(|| *lock(&shared.ambient));
+                        info!(
+                            "oww: '{}' fired score={:.3} preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB ambient_p15={:?} dropped={oww_dropped}",
+                            cand.phrase,
+                            cand.score,
+                            n / SAMPLES_PER_MS,
+                            Opt(speech_end),
+                            ambient.map(|a| a.p15_dbfs),
+                        );
+                        shared.wake_pending.fetch_add(1, Relaxed);
+                        let _ = tx.send(FrontendEvent::Wake {
+                            epoch,
+                            phrase: cand.phrase,
+                            level_db,
+                            ambient,
+                            preroll,
+                        });
+                    }
+                }
             }
         }
 
@@ -1299,11 +1567,19 @@ fn processing(
                         n / SAMPLES_PER_MS,
                         Opt(speech_end)
                     );
+                    let now = pulsar_core::now_ms();
+                    let a_epoch = shared.ambient_epoch.load(Relaxed);
+                    let pre_wake_cutoff =
+                        level_hist.total_samples.saturating_sub(AMBIENT_PRE_WAKE_GUARD_SAMPLES);
+                    let ambient = ambient_tracker
+                        .estimate_before(pre_wake_cutoff, now, a_epoch)
+                        .or_else(|| *lock(&shared.ambient));
                     shared.wake_pending.fetch_add(1, Relaxed);
                     let _ = tx.send(FrontendEvent::Wake {
                         epoch,
                         phrase: hit.phrase,
                         level_db,
+                        ambient,
                         preroll,
                     });
                 }
@@ -1385,6 +1661,7 @@ mod tests {
             epoch: before_mute,
             phrase: "Алиса".to_owned(),
             level_db: -20.0,
+            ambient: None,
             preroll: ring.tail(2),
         };
         shared.wake_pending.fetch_add(1, Relaxed);
@@ -1469,10 +1746,10 @@ mod tests {
                 .map(|i| ((block * 17 + i * 3) % 97) as f32 / 128.0)
                 .collect();
             let before = mini3.values.map(f32::to_bits);
-            mini3.push(&samples[..256]);
+            mini3.push(&samples[..256], |_, _| {});
             assert_eq!(mini3.values.map(f32::to_bits), before);
-            mini3.push(&samples[256..]);
-            full.push(&samples);
+            mini3.push(&samples[256..], |_, _| {});
+            full.push(&samples, |_, _| {});
             old[block % LEVEL_CHUNKS] = mean_square(&samples);
             assert_eq!(full.values.map(f32::to_bits), old.map(f32::to_bits));
             assert_eq!(mini3.values.map(f32::to_bits), old.map(f32::to_bits));
@@ -1793,5 +2070,33 @@ mod tests {
             wake_level_db(&barge_in),
             wake_floor_db(&barge_in)
         ));
+        assert!(oww_window_accepted(&barge_in).is_ok());
+
+        // Single 32 ms room click (-58 dB in 1 block over -91.5 dB silence) -> rejected as impulse!
+        let mut click = [p(-91.5); LEVEL_CHUNKS];
+        click[20] = p(-58.0);
+        assert_eq!(oww_window_accepted(&click), Err("impulse"));
+
+        // Very short 2-block room noise burst (-67 dB over -91.5 dB) -> rejected as short_burst!
+        let mut burst = [p(-91.5); LEVEL_CHUNKS];
+        burst[10] = p(-67.0);
+        burst[11] = p(-67.0);
+        assert_eq!(oww_window_accepted(&burst), Err("short_burst"));
+
+        // Real quiet speech (12 blocks at -72.3 dB over -94.2 dB) -> accepted!
+        assert!(oww_window_accepted(&soft_speech).is_ok());
+
+        // AmbientNoiseTracker computes p15 excluding post-cutoff samples.
+        let mut tr = AmbientNoiseTracker::new();
+        for i in 1..=60u64 {
+            tr.push_block(i * 512, p(-68.0));
+        }
+        // User wake speech right after sample 60*512 must not affect pre-wake ambient estimate.
+        for i in 61..=90u64 {
+            tr.push_block(i * 512, p(-40.0));
+        }
+        let est = tr.estimate_before(60 * 512, 5_000, 1).expect("fresh estimate");
+        assert!((est.p15_dbfs - (-68.0)).abs() < 0.2);
+        assert_eq!(est.valid_frames, 60);
     }
 }
