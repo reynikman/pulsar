@@ -11,23 +11,23 @@ use crate::volume::{MINI2_EARCON_FLOOR, to_raw};
 pub const MINI2_MASTER_DB_RANGE: f32 = 51.0;
 
 /// Multi-level continuous target speech floor curve for Station Mini 2:
-/// `(ambient_p15_dbfs, target_speech_db_below_full_scale)`.
+/// `(ambient_p30_dbfs, target_speech_db_below_full_scale)`.
 ///
-/// Anchored to live Mini 2 room measurements (`-98..-93 dBFS` silence, `-69..-66 dBFS` TV at
-/// volume ~20). Linearly interpolated in dB between breakpoints so speech smoothly tracks levels
-/// 5.5 -> 6.3 -> 7.5 -> 8.5 -> 9.2 -> 9.5 / 10 without step jitter.
+/// Calibrated to live Mini 2 room measurements (`-98..-93 dBFS` silence, `-70.6..-70.1 dBFS` TV
+/// at vol 15–20, `-64.7 dBFS` loud rock on TV). Linearly interpolated in dB between breakpoints
+/// so speech smoothly tracks levels 5.5 -> 6.7 -> 8.1 -> 8.9 -> 9.5 -> 9.6 / 10 without jitter.
 pub const SMART_VOLUME_CURVE: &[(f32, f32)] = &[
-    (-84.0, -23.0), // Quiet room (measured -98..-93 dBFS) -> ~5.5 / 10 (0 dB boost)
-    (-76.0, -18.8), // Soft background / distant talk       -> ~6.3 / 10 (+4.2 dB)
-    (-68.0, -12.8), // Medium TV vol 15-20 (-69..-66 dBFS)  -> ~7.5 / 10 (+10.2 dB)
-    (-60.0, -7.6),  // Loud TV / kitchen noise              -> ~8.5 / 10 (+15.4 dB)
-    (-52.0, -4.0),  // Very loud room                       -> ~9.2 / 10 (+19.0 dB)
-    (-46.0, -2.5),  // Extreme noise ceiling                -> ~9.5 / 10 (+20.5 dB)
+    (-84.0, -23.0), // Quiet room (measured -98..-93 dBFS) -> ~5.5 / 10 (+0.0 dB)
+    (-78.0, -16.8), // Soft background / distant talk       -> ~6.7 / 10 (+6.2 dB)
+    (-70.0, -9.5),  // Medium TV vol 15-20 (-70 dBFS)       -> ~8.1 / 10 (+13.5 dB)
+    (-64.0, -5.5),  // Loud TV / music (-64.7 dBFS)         -> ~8.9 / 10 (+17.5 dB)
+    (-56.0, -2.5),  // Very loud room                       -> ~9.5 / 10 (+20.5 dB)
+    (-50.0, -2.0),  // Extreme noise ceiling                -> ~9.6 / 10 (+21.0 dB)
 ];
 
 /// Absolute ceiling for SmartVolume automatic speech target (even with positive user trim),
-/// preserving full headroom ahead of `dmix` alongside ducked music (`0.75 * 0.74 + 0.15 < 1.0`).
-pub const SMART_VOLUME_CEILING_DB: f32 = -2.5;
+/// preserving full headroom ahead of `dmix` alongside ducked music (`0.794 * 0.736 + 0.15 = 0.734 < 1.0`).
+pub const SMART_VOLUME_CEILING_DB: f32 = -2.0;
 
 /// Minimum valid 32 ms frames required in the ambient window before SmartVolume trusts it.
 pub const AMBIENT_MIN_VALID_FRAMES: u16 = 30;
@@ -401,30 +401,31 @@ mod tests {
         assert_eq!(dq.effective_db, -23.0);
         assert_eq!(dq.reason, SpeechReason::BaseTrim);
 
-        // Medium TV (-67.1 dBFS, live room measurement): ~+10.8 dB -> ~-12.2 dB (~7.6/10).
+        // Medium TV (-70.0 dBFS, live room measurement at TV vol 15-20): +13.5 dB -> -9.5 dB (~8.1/10).
         let dtv = decide_speech_gain(
             m,
             &SpeechPolicyInput {
-                ambient: Some(ambient_at(-67.1, 10_000)),
+                ambient: Some(ambient_at(-70.0, 10_000)),
                 ..base_inp
             },
         );
         assert_eq!(dtv.reason, SpeechReason::SmartVolume);
-        assert!(dtv.applied_boost_db >= 10.0 && dtv.applied_boost_db <= 11.5, "{dtv:?}");
-        assert!(dtv.effective_level_10 >= 7.5 && dtv.effective_level_10 <= 7.8, "{dtv:?}");
+        assert_eq!(dtv.effective_db, -9.5);
+        assert_eq!(dtv.applied_boost_db, 13.5);
+        assert!(dtv.effective_level_10 >= 8.0 && dtv.effective_level_10 <= 8.2, "{dtv:?}");
 
-        // Loud TV (-60 dBFS): ~+15.4 dB -> -7.6 dB (~8.5/10).
+        // Loud TV / rock (-64.0 dBFS): +17.5 dB -> -5.5 dB (~8.9/10).
         let dloud = decide_speech_gain(
             m,
             &SpeechPolicyInput {
-                ambient: Some(ambient_at(-60.0, 10_000)),
+                ambient: Some(ambient_at(-64.0, 10_000)),
                 ..base_inp
             },
         );
-        assert_eq!(dloud.effective_db, -7.6);
-        assert_eq!(dloud.applied_boost_db, 15.4);
+        assert_eq!(dloud.effective_db, -5.5);
+        assert_eq!(dloud.applied_boost_db, 17.5);
 
-        // Extreme noise (-40 dBFS) + positive trim (+6 dB): SmartVolume stays capped at -2.5 dB.
+        // Extreme noise (-40 dBFS) + positive trim (+6 dB): SmartVolume stays capped at -2.0 dB.
         let dmax = decide_speech_gain(
             m,
             &SpeechPolicyInput {
@@ -435,13 +436,13 @@ mod tests {
         );
         assert_eq!(dmax.effective_db, SMART_VOLUME_CEILING_DB);
 
-        // When user already set speaker to 8/10 (-10.2 dB) and TV only needs 7.5/10 (-12.8 dB),
+        // When user already set speaker to 8.5/10 (-7.6 dB) and TV only needs 8.1/10 (-9.5 dB),
         // SmartVolume adds 0 dB (target floor, never stacks on top of already-loud volume).
         let dalready_loud = decide_speech_gain(
             m,
             &SpeechPolicyInput {
-                volume: 0.80,
-                ambient: Some(ambient_at(-68.0, 10_000)),
+                volume: 0.85,
+                ambient: Some(ambient_at(-70.0, 10_000)),
                 ..base_inp
             },
         );

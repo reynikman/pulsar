@@ -1072,10 +1072,10 @@ impl AmbientNoiseTracker {
             energy_to_dbfs(arr[idx.min(n - 1)])
         };
         Some(pulsar_core::speech_policy::AmbientEstimate {
-            p15_dbfs: q(slice, 0.15),
+            p15_dbfs: q(slice, 0.30),
             p50_dbfs: q(slice, 0.50),
             p80_dbfs: q(slice, 0.80),
-            speech_band_p15_dbfs: q(sb_slice, 0.15),
+            speech_band_p15_dbfs: q(sb_slice, 0.30),
             captured_at_ms: now_ms,
             valid_frames: n as u16,
             epoch,
