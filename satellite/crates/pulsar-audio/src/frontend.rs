@@ -2290,10 +2290,12 @@ mod tests {
         );
         assert_eq!(oww_window_accepted(&far_room, 0.95, true), Err("quiet"));
         assert_eq!(oww_window_accepted(&far_room, 0.996, false), Err("quiet"));
-        // Even with score=1.0, a 2-block far-room click is rejected as short_burst.
+        // Even with score=1.0, a 3-block far-room burst (-74.0 dB -> top-mean ~-80.0 dB,
+        // SNR ~14.5 dB) is rejected as short_burst (<4 active blocks).
         let mut far_click = [p(-94.5); LEVEL_CHUNKS];
-        far_click[10] = p(-80.0);
-        far_click[11] = p(-80.0);
+        far_click[10] = p(-74.0);
+        far_click[11] = p(-74.0);
+        far_click[12] = p(-74.0);
         assert_eq!(oww_window_accepted(&far_click, 1.0, true), Err("short_burst"));
 
         // AmbientNoiseTracker computes p15 excluding post-cutoff samples and attenuates 60 Hz hum
