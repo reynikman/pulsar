@@ -366,6 +366,7 @@ impl Controller {
         self.mic.set_streaming(self.arbitrating);
         if self.phase == Phase::Listening {
             self.phase = Phase::Processing;
+            self.update_duck();
         }
     }
 
@@ -514,9 +515,9 @@ impl Controller {
         }
         // Сам ответ заменит сигнал в ANNOUNCE, включая PCM, уже поставленный в очередь.
         self.thinking.disarm(&mut self.timers);
-        self.update_duck();
         self.tts_played = true;
         self.phase = Phase::Speaking;
+        self.update_duck();
         self.update_ui();
         let url = self.tts_url.clone();
         let dialog = self.dialog;

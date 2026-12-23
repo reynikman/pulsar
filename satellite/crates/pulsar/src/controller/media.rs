@@ -11,6 +11,10 @@ use super::logic::{self, Phase, cxx_max, cxx_min};
 use super::{Controller, DUCK_GAIN, Pending, SOUNDS};
 use crate::messages;
 
+/// Listening-phase music ceiling (-40 dB = 0.01) so loud 8-10/10 playback on Mini 2 drops out
+/// of the way of Whisper and speaker_id during dictation (+23.5 dB extra duck at 10/10).
+const LISTENING_MUSIC_CEILING: f32 = 0.01;
+
 impl Controller {
     pub(super) fn update_duck(&mut self) {
         let want = logic::want_duck(
@@ -20,6 +24,7 @@ impl Controller {
             self.closing_earcon,
             self.thinking.is_playing(),
         );
+        let want_listening = self.phase == Phase::Listening;
         // Freeze ambient estimation during active user speech (Listening), TTS (Speaking),
         // announcements, timers, earcons, or thinking cues — NOT during silent Processing so
         // fresh room noise can still be sampled if wake followed immediately after a prior reply.
@@ -32,10 +37,11 @@ impl Controller {
         if self.phase != Phase::Speaking {
             self.mic.set_speaking_mode(0);
         }
-        if want == self.ducked {
+        if want == self.ducked && want_listening == self.listening_ducked {
             return;
         }
         self.ducked = want;
+        self.listening_ducked = want_listening;
         self.apply_gains();
     }
 
@@ -48,6 +54,8 @@ impl Controller {
         let silent = self.st.muted || self.st.volume <= 0.0;
         let music = if silent {
             0.0
+        } else if self.listening_ducked {
+            (eff_gain * DUCK_GAIN).min(LISTENING_MUSIC_CEILING)
         } else {
             eff_gain * if self.ducked { DUCK_GAIN } else { 1.0 }
         };

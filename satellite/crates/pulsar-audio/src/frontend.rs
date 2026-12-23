@@ -888,12 +888,21 @@ pub(crate) fn oww_level_accepted(level_db: f32, floor_db: f32) -> bool {
 /// Full acoustic gate over the candidate's 47-block window: rejects silence, steady hum,
 /// single-block impulsive clicks, and ultra-short room bursts in quiet rooms without blocking
 /// continuous speech or noisy TV barge-in.
-pub(crate) fn oww_window_accepted(h: &[f32; LEVEL_CHUNKS]) -> Result<(f32, f32), &'static str> {
+/// Narrow high-confidence far-field lane (adjacent rooms in a quiet house, outside local
+/// playback/TTS): allows `-83..-77 dB` only when `floor <= -90 dB`, `score >= 0.98`,
+/// `snr >= 12 dB`, `active_blocks >= 4`, and `impulse_ratio <= 0.68`.
+const OWW_FAR_QUIET_FLOOR_DB: f32 = -83.0;
+const OWW_FAR_QUIET_ROOM_MAX_DB: f32 = -90.0;
+const OWW_FAR_QUIET_MIN_SCORE: f32 = 0.98;
+const OWW_FAR_QUIET_MIN_SNR_DB: f32 = 12.0;
+
+pub(crate) fn oww_window_accepted(
+    h: &[f32; LEVEL_CHUNKS],
+    score: f32,
+    allow_far_quiet: bool,
+) -> Result<(f32, f32, bool), &'static str> {
     let level_db = wake_level_db(h);
     let floor_db = wake_floor_db(h);
-    if level_db < OWW_HARD_FLOOR_DB {
-        return Err("quiet");
-    }
     let mut sum_e = 0.0f64;
     let mut max_e = 0.0f64;
     for &v in h {
@@ -906,7 +915,25 @@ pub(crate) fn oww_window_accepted(h: &[f32; LEVEL_CHUNKS]) -> Result<(f32, f32),
     if sum_e > 0.0 && (max_e / sum_e) as f32 > OWW_MAX_IMPULSE_RATIO {
         return Err("impulse");
     }
-    if level_db < OWW_CLEAR_SPEECH_DB && (level_db - floor_db) < OWW_MIN_SNR_DB {
+    let snr_db = level_db - floor_db;
+    if level_db < OWW_HARD_FLOOR_DB {
+        if allow_far_quiet
+            && level_db >= OWW_FAR_QUIET_FLOOR_DB
+            && floor_db <= OWW_FAR_QUIET_ROOM_MAX_DB
+            && score >= OWW_FAR_QUIET_MIN_SCORE
+            && snr_db >= OWW_FAR_QUIET_MIN_SNR_DB
+        {
+            let active_thresh_db = (floor_db + 8.0).max(-85.0);
+            let active_thresh_e = 10f32.powf(active_thresh_db / 10.0);
+            let active_blocks = h.iter().filter(|&&e| e >= active_thresh_e).count();
+            if active_blocks < OWW_QUIET_MIN_ACTIVE_BLOCKS {
+                return Err("short_burst");
+            }
+            return Ok((level_db, floor_db, true));
+        }
+        return Err("quiet");
+    }
+    if level_db < OWW_CLEAR_SPEECH_DB && snr_db < OWW_MIN_SNR_DB {
         return Err("low_snr");
     }
     if floor_db < OWW_QUIET_FLOOR_DB {
@@ -917,7 +944,7 @@ pub(crate) fn oww_window_accepted(h: &[f32; LEVEL_CHUNKS]) -> Result<(f32, f32),
             return Err("short_burst");
         }
     }
-    Ok((level_db, floor_db))
+    Ok((level_db, floor_db, false))
 }
 
 fn mean_square(d: &[f32]) -> f32 {
@@ -1647,11 +1674,14 @@ fn processing(
             });
             if !in_accepted_cooldown {
                 let win = level_hist.window_at(cand.end_sample);
-                let gate = oww_window_accepted(&win).and_then(|(level_db, floor_db)| {
-                    let elapsed = cand.end_sample.saturating_sub(speaking_started_sample);
-                    barge_in_accepted(cur_speaking_mode, elapsed, cand.score, level_db - floor_db)
-                        .map(|()| (level_db, floor_db))
-                });
+                let allow_far_quiet = cur_speaking_mode == 0 && spk_quiet;
+                let gate = oww_window_accepted(&win, cand.score, allow_far_quiet).and_then(
+                    |(level_db, floor_db, far_quiet)| {
+                        let elapsed = cand.end_sample.saturating_sub(speaking_started_sample);
+                        barge_in_accepted(cur_speaking_mode, elapsed, cand.score, level_db - floor_db)
+                            .map(|()| (level_db, floor_db, far_quiet))
+                    },
+                );
                 match gate {
                     Err(reason) => {
                         let dup_reject = last_rejected_log_sample.is_some_and(|prev| {
@@ -1668,7 +1698,7 @@ fn processing(
                             );
                         }
                     }
-                    Ok((level_db, floor_db)) => {
+                    Ok((level_db, floor_db, far_quiet)) => {
                         last_accepted_wake_sample = Some(cand.end_sample);
                         let speech_end = level_hist.speech_end_ms();
                         let offset_ms = shared.command_offset_ms.load(Relaxed);
@@ -1684,7 +1714,7 @@ fn processing(
                             .estimate_before(pre_wake_cutoff, now, a_epoch)
                             .or_else(|| *lock(&shared.ambient));
                         info!(
-                            "oww: '{}' fired score={:.3} preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB ambient_p15={:?} dropped={oww_dropped}",
+                            "oww: '{}' fired score={:.3} preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB far_quiet={far_quiet} ambient_p15={:?} dropped={oww_dropped}",
                             cand.phrase,
                             cand.score,
                             n / SAMPLES_PER_MS,
@@ -2229,21 +2259,42 @@ mod tests {
             wake_level_db(&barge_in),
             wake_floor_db(&barge_in)
         ));
-        assert!(oww_window_accepted(&barge_in).is_ok());
+        assert!(oww_window_accepted(&barge_in, 0.95, false).is_ok());
 
         // Single 32 ms room click (-58 dB in 1 block over -91.5 dB silence) -> rejected as impulse!
         let mut click = [p(-91.5); LEVEL_CHUNKS];
         click[20] = p(-58.0);
-        assert_eq!(oww_window_accepted(&click), Err("impulse"));
+        assert_eq!(oww_window_accepted(&click, 0.99, true), Err("impulse"));
 
         // Very short 2-block room noise burst (-67 dB over -91.5 dB) -> rejected as short_burst!
         let mut burst = [p(-91.5); LEVEL_CHUNKS];
         burst[10] = p(-67.0);
         burst[11] = p(-67.0);
-        assert_eq!(oww_window_accepted(&burst), Err("short_burst"));
+        assert_eq!(oww_window_accepted(&burst, 0.99, true), Err("short_burst"));
 
-        // Real quiet speech (12 blocks at -72.3 dB over -94.2 dB) -> accepted!
-        assert!(oww_window_accepted(&soft_speech).is_ok());
+        // Real quiet speech (12 blocks at -72.3 dB over -94.2 dB) -> accepted on standard lane!
+        assert_eq!(
+            oww_window_accepted(&soft_speech, 0.95, true).map(|(_, _, fq)| fq),
+            Ok(false)
+        );
+
+        // Adjacent-room voice (-81.0 dB over -94.5 dB floor, SNR 13.5 dB, 10 active blocks):
+        // accepted on far_quiet lane when score >= 0.98 and no local playback, rejected otherwise.
+        let mut far_room = [p(-94.5); LEVEL_CHUNKS];
+        for v in &mut far_room[..10] {
+            *v = p(-81.0);
+        }
+        assert_eq!(
+            oww_window_accepted(&far_room, 0.996, true).map(|(_, _, fq)| fq),
+            Ok(true)
+        );
+        assert_eq!(oww_window_accepted(&far_room, 0.95, true), Err("quiet"));
+        assert_eq!(oww_window_accepted(&far_room, 0.996, false), Err("quiet"));
+        // Even with score=1.0, a 2-block far-room click is rejected as short_burst.
+        let mut far_click = [p(-94.5); LEVEL_CHUNKS];
+        far_click[10] = p(-80.0);
+        far_click[11] = p(-80.0);
+        assert_eq!(oww_window_accepted(&far_click, 1.0, true), Err("short_burst"));
 
         // AmbientNoiseTracker computes p15 excluding post-cutoff samples and attenuates 60 Hz hum
         // in the parallel 250–3400 Hz speech-band metric.
