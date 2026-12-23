@@ -14,6 +14,7 @@ use std::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::AcqRel, Ordering::Acquire,
     Ordering::Relaxed,
 };
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -26,13 +27,22 @@ use pulsar_core::i18n::language;
 use pulsar_core::model::{CaptureFormat, Model};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use crate::engine::{Engine, SPOTTER_RATE, VQE_OMNI, db_to_gain, to_s16};
+use crate::engine::{Engine, SPOTTER_RATE, VQE_BNR, VQE_OMNI, db_to_gain, to_s16};
+use crate::oww;
 use crate::spectrum::SpectrumAnalyzer;
 
 /// Wake word level window: 1.5 s in 32 ms blocks at 16 kHz, independent of VQE chunk size.
 /// Long enough to cover the phrase when the spotter confirms; the loudest blocks are the phrase.
 const LEVEL_CHUNKS: usize = 47;
 const LEVEL_TOP: usize = 8;
+/// Quietest blocks in the 1.5 s window used to estimate the ambient noise floor around a wake word.
+const LEVEL_FLOOR_BOTTOM: usize = 10;
+/// Hard floor for openWakeWord: room silence/creaks below this never fire (blocks -81..-90 dB).
+const OWW_HARD_FLOOR_DB: f32 = -77.0;
+/// Above this level, speech is clearly louder than background (covers very loud barge-in).
+const OWW_CLEAR_SPEECH_DB: f32 = -55.0;
+/// Required margin above the local ambient floor in [-77, -55) dB (blocks AEC music leak & hum).
+const OWW_MIN_SNR_DB: f32 = 4.0;
 /// Samples of one level window block: 32 ms at 16 kHz.
 const LEVEL_SAMPLES: usize = 512;
 /// Pre-roll ring: 1.024 s at 16 kHz (32 chunks of 32 ms, 64 of 16 ms on the Mini 3 and Mini),
@@ -143,12 +153,29 @@ pub fn spawn(
         _events: tx.clone(),
     };
     let command_dir = command_model_dir.filter(|d| !d.as_os_str().is_empty());
+    // OpenWakeWord takes over detection when its models are installed; the VQE (echo
+    // cancellation) and the command spotter stay Yandex. The Yandex wake spotter is still
+    // started — an empty model path crashes its C wrapper — but it is never fed while
+    // OpenWakeWord runs.
+    let oww = match oww::Oww::load(std::path::Path::new(oww::DIR)) {
+        Ok(o) => {
+            info!(
+                "wake engine: openWakeWord '{}' (yandex spotter off)",
+                o.name
+            );
+            Some(o)
+        }
+        Err(e) => {
+            info!("wake engine: yandex spotter ({e})");
+            None
+        }
+    };
     let started = match Engine::start(model, &wake_model_dirs, command_dir.as_deref()) {
         Some(eng) => {
             inner.frame = eng.frame();
             inner.initial_wake_model = eng.wake_dir().to_path_buf();
             inner
-                .start_threads(model, eng, tx)
+                .start_threads(model, eng, oww, tx)
                 .inspect_err(|e| error!("{}", msg::audio_threads(language(), e)))
                 .is_ok()
         }
@@ -179,8 +206,20 @@ impl FrontendHandle {
         id
     }
 
+    /// Whether OpenWakeWord hits become wake words (the Yandex spotter is unaffected).
+    pub fn set_oww(&self, on: bool) {
+        // Only a real change invalidates what the detector already heard.
+        if self.inner.shared.oww_on.swap(on, Relaxed) != on {
+            self.inner.shared.oww_gen.fetch_add(1, Relaxed);
+        }
+    }
+
     /// Блокирует голосовой ввод; события и пре-ролл из предыдущего поколения недействительны.
     pub fn set_detection(&self, on: bool) {
+        // Anything the detector heard before this point belongs to the previous state.
+        if self.inner.shared.voice_epoch().enabled() != on {
+            self.inner.shared.oww_gen.fetch_add(1, Relaxed);
+        }
         self.inner.shared.set_detection(on);
     }
 
@@ -258,6 +297,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Written by the handle, read by the threads (and the counters the other way round).
+/// A hit from the detector together with the detection generation it was heard under.
+type OwwHit = Arc<Mutex<Option<(u32, String)>>>;
+
 struct Shared {
     running: AtomicBool,
     // With stop_cv: wakes the capture thread's reopen delay on stop.
@@ -272,6 +314,11 @@ struct Shared {
     command_offset_ms: AtomicI32,
     mic_gain_db: AtomicU32,
     music: AtomicBool,
+    /// OpenWakeWord hits count as wake words only while this is set (HA select «Wake engine»).
+    oww_on: AtomicBool,
+    /// Bumped whenever `detect` or `oww_on` changes: a hit computed under the previous state is
+    /// stale (it was heard while muted, or with the engine off) and must not become a Wake.
+    oww_gen: AtomicU32,
     pending_model: Mutex<Option<(ModelId, PathBuf)>>,
     next_model: AtomicU64,
     tap_on: AtomicBool,
@@ -286,6 +333,8 @@ impl Shared {
     fn new(voice_enabled: bool) -> Self {
         Shared {
             running: AtomicBool::new(false),
+            oww_on: AtomicBool::new(false),
+            oww_gen: AtomicU32::new(0),
             stop_lock: Mutex::new(()),
             stop_cv: Condvar::new(),
             voice_epoch: AtomicU32::new(u32::from(!voice_enabled)),
@@ -376,6 +425,7 @@ impl Inner {
         &mut self,
         model: &'static Model,
         eng: Engine,
+        oww: Option<oww::Oww>,
         tx: UnboundedSender<FrontendEvent>,
     ) -> std::io::Result<()> {
         let nch = model.capture_channels as usize;
@@ -398,7 +448,7 @@ impl Inner {
             std::thread::Builder::new()
                 .name("audio-process".into())
                 .stack_size(PROCESSING_STACK)
-                .spawn(move || processing(model, eng, &shared, &pipe, &tx))?,
+                .spawn(move || processing(model, eng, oww, &shared, &pipe, &tx))?,
         );
         Ok(())
     }
@@ -744,6 +794,27 @@ pub(crate) fn wake_level_db(h: &[f32; LEVEL_CHUNKS]) -> f32 {
     (db * 10.0).round() / 10.0
 }
 
+pub(crate) fn wake_floor_db(h: &[f32; LEVEL_CHUNKS]) -> f32 {
+    let mut s = *h;
+    s.sort_unstable_by(|a, b| a.total_cmp(b));
+    let mut sum = 0.0f32;
+    for &v in &s[..LEVEL_FLOOR_BOTTOM] {
+        sum += v;
+    }
+    let db = (10.0 * (sum / LEVEL_FLOOR_BOTTOM as f32 + 1e-10).log10()).clamp(-100.0, 0.0);
+    (db * 10.0).round() / 10.0
+}
+
+pub(crate) fn oww_level_accepted(level_db: f32, floor_db: f32) -> bool {
+    if level_db < OWW_HARD_FLOOR_DB {
+        return false;
+    }
+    if level_db >= OWW_CLEAR_SPEECH_DB {
+        return true;
+    }
+    (level_db - floor_db) >= OWW_MIN_SNR_DB
+}
+
 fn mean_square(d: &[f32]) -> f32 {
     let mut sq = 0.0f64;
     for &v in d {
@@ -931,6 +1002,7 @@ fn update_spotter_epoch(
 fn processing(
     model: &'static Model,
     mut eng: Engine,
+    mut oww: Option<oww::Oww>,
     shared: &Shared,
     pipe: &Pipe,
     tx: &UnboundedSender<FrontendEvent>,
@@ -953,6 +1025,70 @@ fn processing(
     let mut spotter_epoch = None;
     let mut gain_db = shared.mic_gain_db.load(Relaxed);
     let mut gain = db_to_gain(gain_db);
+    let mut ha_ch = match std::fs::read_to_string("/data/pulsar/vqe_ha_channel") {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("bnr") => VQE_BNR,
+        _ => VQE_OMNI,
+    };
+    if ha_ch != VQE_OMNI && !eng.has_output(ha_ch) {
+        warn!(
+            "vqe_ha_channel: requested channel {ha_ch} unavailable in VQE preset, falling back to VQE_OMNI ({VQE_OMNI})"
+        );
+        ha_ch = VQE_OMNI;
+    }
+    info!(
+        "vqe_ha_channel: {} (id={ha_ch})",
+        if ha_ch == VQE_BNR { "bnr" } else { "omni" }
+    );
+
+    // OpenWakeWord runs on its own thread: this loop only copies chunks into a bounded channel, so
+    // a slow detector can never starve capture (which showed up as "processing behind, dropping
+    // frames"). A hit arrives as a phrase in `oww_hit` and is turned into a Wake here, where the
+    // pre-roll ring lives.
+    let mut oww_hit: Option<OwwHit> = None;
+    let mut oww_tx: Option<SyncSender<(u32, Vec<f32>)>> = None;
+    let mut oww_dropped: u64 = 0;
+    if let Some(owwm) = oww.take() {
+        let name = owwm.name.clone();
+        let hit = Arc::new(Mutex::new(None::<(u32, String)>));
+        let (txq, rxq) = sync_channel::<(u32, Vec<f32>)>(8);
+        let slot = hit.clone();
+        match std::thread::Builder::new()
+            .name("oww".into())
+            .spawn(move || {
+                let mut o = owwm;
+                let mut last_seq: Option<u32> = None;
+                while let Ok((seq, chunk)) = rxq.recv() {
+                    // A generation change means mute or an engine switch: the buffer still holds
+                    // audio from before it, and scoring that would fire on the wrong phrase.
+                    if last_seq != Some(seq) {
+                        o.reset();
+                        last_seq = Some(seq);
+                    }
+                    if let Some(score) = o.push(&chunk) {
+                        info!(
+                            "oww: score={score:.3} (max={:.3}, thr={:.2}) '{}'",
+                            o.max_score, o.threshold, o.name
+                        );
+                        let mut g = lock(&slot);
+                        if g.is_none() {
+                            *g = Some((seq, o.name.clone()));
+                        }
+                    }
+                    if let Some(e) = o.error.take() {
+                        error!("oww: graph error: {e}");
+                    }
+                }
+            }) {
+            Ok(_) => {
+                info!(
+                    "wake engine: openWakeWord '{name}' on its own thread (yandex spotter still fed)"
+                );
+                oww_hit = Some(hit);
+                oww_tx = Some(txq);
+            }
+            Err(e) => error!("oww: thread failed to start ({e}); wake word stays Yandex only"),
+        }
+    }
 
     while shared.running() {
         let pending = lock(&shared.pending_model).take();
@@ -1017,10 +1153,8 @@ fn processing(
             continue;
         }
 
-        // В HA и в кольцо пре-ролла идёт VQE_OMNI — главный канал распознавания стока, с усилением
-        // `set_mic_gain`; см. docs/hardware.md, «Библиотеки Яндекса (C API)». Уровень для арбитража
-        // считается по нему же без усиления: он очищен от собственного воспроизведения станции и
-        // не зависит от настройки.
+        // Ветка A (всегда VQE_OMNI): уровень для арбитража/OWW-гейта и детектор openWakeWord
+        // не зависят от выбора канала речи для HA (omni vs bnr).
         let omni = eng.output(VQE_OMNI);
         if let Some(d) = omni
             && !d.is_empty()
@@ -1036,51 +1170,143 @@ fn processing(
             ring.clear();
         }
 
+        if let Some(d) = omni
+            && let Some(q) = oww_tx.as_ref()
+            && shared.oww_on.load(Relaxed)
+        {
+            // the chunk carries the generation it was captured under, so a hit computed
+            // after a mute or an engine switch can be told apart from a live one.
+            let seq = shared.oww_gen.load(Relaxed);
+            // try_send, never block: a full queue means the detector is behind, and the
+            // audio path matters more than the discarded 80 ms.
+            // The mel graph wants PCM16-scale samples, not the VQE's [-1, 1].
+            // Apply mic_gain_db (clamped to [-1, 1]) so quiet/music-ducked speech (-55 dBFS raw)
+            // reaches the classifier's trained dynamic range (-30..-10 dBFS).
+            let pcm: Vec<f32> = d
+                .iter()
+                .map(|&v| f32::from(to_s16((v * gain).clamp(-1.0, 1.0))))
+                .collect();
+            match q.try_send((seq, pcm)) {
+                Ok(()) => {}
+                Err(std::sync::mpsc::TrySendError::Full(_)) => oww_dropped += 1,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
+            }
+        }
+
+        // Ветка B (речь в кольцо пре-ролла и HA Assist): VQE_OMNI или экспериментальный VQE_BNR.
+        // При некорректном кадре не-OMNI канала однократно переключаемся на VQE_OMNI на всю сессию.
+        let ha_pcm = if ha_ch == VQE_OMNI {
+            omni
+        } else {
+            match eng.output(ha_ch) {
+                Some(d) if d.len() == frame => Some(d),
+                other => {
+                    warn!(
+                        "vqe_ha_channel: channel {ha_ch} returned len={:?} (expected {frame}), falling back to VQE_OMNI ({VQE_OMNI})",
+                        other.map(|s| s.len())
+                    );
+                    ha_ch = VQE_OMNI;
+                    ring.clear();
+                    omni
+                }
+            }
+        };
+
         // Every chunk goes into the ring, so a pre-roll never spans a gap. A `Wake` not yet
         // handled holds the stream open: the owner switches streaming on only when it handles
         // the event, and the chunks in between continue the pre-roll. `wake_pending` is read
         // first: its Acquire pairs with `wake_handled`, after the owner's `set_streaming(true)`.
-        match omni {
+        match ha_pcm {
             Some(d) => {
-                if let Some(slot) = ring.push(d, gain)
-                    && (shared.wake_pending.load(Acquire) > 0 || shared.stream.load(Relaxed))
-                {
-                    let _ = tx.send(FrontendEvent::Audio {
-                        epoch,
-                        pcm: slot.to_vec(),
-                    });
+                if shared.accepts_voice(epoch) {
+                    if let Some(slot) = ring.push(d, gain)
+                        && (shared.wake_pending.load(Acquire) > 0 || shared.stream.load(Relaxed))
+                    {
+                        let _ = tx.send(FrontendEvent::Audio {
+                            epoch,
+                            pcm: slot.to_vec(),
+                        });
+                    }
+                } else {
+                    // Muted: nothing heard now may survive into a pre-roll or an STT stream.
+                    ring.clear();
                 }
             }
             None => ring.clear(),
         }
 
-        let hits = eng.feed_wake();
-        if !hits.is_empty() {
+        // OpenWakeWord's hit is reported by its thread; build the Wake here so the pre-roll comes
+        // from the ring this loop owns.
+        // The slot is taken unconditionally: a hit from before a mute or an engine switch is
+        // dropped here instead of firing on the first frame after the state changes.
+        if let Some(slot) = oww_hit.as_ref()
+            && let Some((seq, phrase)) = lock(slot).take()
+            && seq == shared.oww_gen.load(Relaxed)
+            && shared.accepts_voice(epoch)
+            && shared.oww_on.load(Relaxed)
+        {
             let level_db = wake_level_db(&level_hist.values);
-            let speech_end = level_hist.speech_end_ms();
-            let offset_ms = shared.command_offset_ms.load(Relaxed);
-            for hit in hits {
-                // ring.push выше в этой же итерации: конец кольца = конец поданного спотеру,
-                // так что ring.tail(after) начинается в точке хита.
-                let stored = ring.stored();
-                if let Some(a) = hit.after.filter(|&a| a > stored) {
-                    warn!("{}", msg::wake_anchor_outside_ring(language(), a, stored));
-                }
-                let n = preroll_samples(hit.after, offset_ms, stored);
+            let floor_db = wake_floor_db(&level_hist.values);
+            let snr_db = level_db - floor_db;
+            if !oww_level_accepted(level_db, floor_db) {
+                info!(
+                    "oww: '{phrase}' ignored (quiet: {level_db:.1} dB, floor {floor_db:.1} dB, snr {snr_db:.1} dB)"
+                );
+            } else {
+                let speech_end = level_hist.speech_end_ms();
+                let offset_ms = shared.command_offset_ms.load(Relaxed);
+                // OWW fires ~200-350 ms after the end of the wake word; 320 ms preserves the first
+                // word when the user speaks right after "Домовой" without pausing, while staying
+                // well below the 1024 ms ring so pre-duck audio does not confuse HA Silero VAD.
+                const OWW_PREROLL_MS: usize = 320;
+                let default_after = (OWW_PREROLL_MS * SAMPLES_PER_MS).min(ring.stored());
+                let n = preroll_samples(Some(default_after), offset_ms, ring.stored());
                 let preroll = ring.tail(n);
                 info!(
-                    "wake anchor: unhandled={} preroll={} ms speech_end={} ms",
-                    Opt(hit.unhandled),
+                    "oww: '{phrase}' fired preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB dropped={oww_dropped}",
                     n / SAMPLES_PER_MS,
                     Opt(speech_end)
                 );
                 shared.wake_pending.fetch_add(1, Relaxed);
                 let _ = tx.send(FrontendEvent::Wake {
                     epoch,
-                    phrase: hit.phrase,
+                    phrase,
                     level_db,
                     preroll,
                 });
+            }
+        }
+
+        // When OWW custom wake word is active, do not fire stock Yandex spotter ("Алиса") on TV/noise.
+        if shared.accepts_voice(epoch) && !shared.oww_on.load(Relaxed) {
+            let hits = eng.feed_wake();
+            if !hits.is_empty() {
+                let level_db = wake_level_db(&level_hist.values);
+                let speech_end = level_hist.speech_end_ms();
+                let offset_ms = shared.command_offset_ms.load(Relaxed);
+                for hit in hits {
+                    // ring.push выше в этой же итерации: конец кольца = конец поданного спотеру,
+                    // так что ring.tail(after) начинается в точке хита.
+                    let stored = ring.stored();
+                    if let Some(a) = hit.after.filter(|&a| a > stored) {
+                        warn!("{}", msg::wake_anchor_outside_ring(language(), a, stored));
+                    }
+                    let n = preroll_samples(hit.after, offset_ms, stored);
+                    let preroll = ring.tail(n);
+                    info!(
+                        "wake anchor: unhandled={} preroll={} ms speech_end={} ms",
+                        Opt(hit.unhandled),
+                        n / SAMPLES_PER_MS,
+                        Opt(speech_end)
+                    );
+                    shared.wake_pending.fetch_add(1, Relaxed);
+                    let _ = tx.send(FrontendEvent::Wake {
+                        epoch,
+                        phrase: hit.phrase,
+                        level_db,
+                        preroll,
+                    });
+                }
             }
         }
         if shared.commands.load(Relaxed) {
@@ -1500,6 +1726,72 @@ mod tests {
         assert!(matches!(
             rx.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn oww_adaptive_gate_blocks_silence_and_allows_quiet_speech() {
+        let p = |db: f32| 10f32.powf(db / 10.0);
+
+        // Flat room silence at -78 dB -> rejected (SNR ~0 dB).
+        let silence = [p(-78.0); LEVEL_CHUNKS];
+        assert!(!oww_level_accepted(
+            wake_level_db(&silence),
+            wake_floor_db(&silence)
+        ));
+
+        // Flat steady hum at -70 dB -> rejected (SNR ~0 dB, below OWW_CLEAR_SPEECH_DB).
+        let hum = [p(-70.0); LEVEL_CHUNKS];
+        assert!(!oww_level_accepted(wake_level_db(&hum), wake_floor_db(&hum)));
+
+        // Quiet room creak/phantom at -81.3 dB over -91.6 dB floor -> rejected (below -77 dB).
+        let mut silence_creak = [p(-91.6); LEVEL_CHUNKS];
+        for v in &mut silence_creak[..12] {
+            *v = p(-81.3);
+        }
+        assert!(!oww_level_accepted(
+            wake_level_db(&silence_creak),
+            wake_floor_db(&silence_creak)
+        ));
+
+        // Music leaking through AEC at -62.4 dB over -64.6 dB floor (SNR 2.2 dB) -> rejected.
+        let mut music_leak = [p(-64.6); LEVEL_CHUNKS];
+        for v in &mut music_leak[..12] {
+            *v = p(-62.4);
+        }
+        assert!(!oww_level_accepted(
+            wake_level_db(&music_leak),
+            wake_floor_db(&music_leak)
+        ));
+
+        // Quiet speech at -74 dB over -82 dB room floor -> accepted (SNR 8 dB).
+        let mut quiet_speech = [p(-82.0); LEVEL_CHUNKS];
+        for v in &mut quiet_speech[..16] {
+            *v = p(-74.0);
+        }
+        assert!(oww_level_accepted(
+            wake_level_db(&quiet_speech),
+            wake_floor_db(&quiet_speech)
+        ));
+
+        // Mom's quietest real phrase at -72.3 dB over -94.2 dB room floor -> accepted.
+        let mut soft_speech = [p(-94.2); LEVEL_CHUNKS];
+        for v in &mut soft_speech[..12] {
+            *v = p(-72.3);
+        }
+        assert!(oww_level_accepted(
+            wake_level_db(&soft_speech),
+            wake_floor_db(&soft_speech)
+        ));
+
+        // Loud barge-in speech (-53 dB) over loud music (-55 dB) -> accepted.
+        let mut barge_in = [p(-55.0); LEVEL_CHUNKS];
+        for v in &mut barge_in[..12] {
+            *v = p(-53.0);
+        }
+        assert!(oww_level_accepted(
+            wake_level_db(&barge_in),
+            wake_floor_db(&barge_in)
         ));
     }
 }

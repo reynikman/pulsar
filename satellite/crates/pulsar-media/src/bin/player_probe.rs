@@ -226,7 +226,7 @@ impl Probe {
                 );
                 return Step::Continue;
             }
-            PlayerEvent::Started { .. } => return Step::Continue,
+            PlayerEvent::Started { .. } | PlayerEvent::MusicTelemetry(_) => return Step::Continue,
             PlayerEvent::Done { id, outcome } => {
                 (Some(id), u8::from(outcome == PlayOutcome::Played))
             }

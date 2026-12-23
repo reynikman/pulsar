@@ -117,6 +117,7 @@ impl Controller {
     pub(super) fn voice_link_lost(&mut self) {
         self.run.reset();
         self.followup = logic::Followup::default();
+        self.dialog_from_domovoy = false;
         self.tts_report_owed = false;
         if matches!(self.phase, Phase::Listening | Phase::Processing) {
             self.finish_interaction();
@@ -141,21 +142,37 @@ impl Controller {
             }
             return self.stop_timer_ring();
         }
-        if matches!(self.phase, Phase::Listening | Phase::Processing) || self.arbitrating {
+        if self.arbitrating {
             return;
+        }
+        if self.phase == Phase::Listening {
+            if self.wake_dialog || !self.dialog_from_domovoy {
+                return;
+            }
+            // Явная фраза активации во время автоматического follow-up обрывает старый диалог,
+            // чтобы новая команда пошла в чистый конвейер HA (включая локальные триггеры).
+            self.finish_interaction();
         }
         self.interrupt_thinking_cue();
         let voice = self.api.voice_subscribed();
         self.bt_voice_until_ms = 0;
         // Станция, проигравшая прошлый арбитраж, может ответить на новый wake.
         self.commands_blocked_until_ms = 0;
+        let wake_phrase = if phrase.is_empty() {
+            logic::wake_word_phrase(&self.active_wake_word)
+        } else {
+            phrase
+        };
         if !self.arbitration_on() || (!voice && self.bt.is_none()) {
-            return self.answer_wake(PipelineStart::WakeWord, preroll, voice);
+            return self.answer_wake(
+                PipelineStart::Arbitrated(wake_phrase.to_owned()),
+                preroll,
+                voice,
+            );
         }
         self.arbitrating = true;
         self.arb_phrase.clear();
-        self.arb_phrase
-            .push_str(logic::wake_word_phrase(&self.active_wake_word));
+        self.arb_phrase.push_str(wake_phrase);
         self.arb_captures_voice = voice;
         self.arb_audio = if voice { preroll } else { Vec::new() };
         self.arb_command.clear();
@@ -165,7 +182,7 @@ impl Controller {
         self.update_ui();
         self.arb_level = level_db;
         self.arb_claim = Some(if voice {
-            let busy = self.phase == Phase::Speaking || self.announcing;
+            let busy = matches!(self.phase, Phase::Speaking | Phase::Processing) || self.announcing;
             self.arbiter
                 .claim(&self.active_wake_word, level_db, busy, true)
         } else {
@@ -181,7 +198,7 @@ impl Controller {
         if self.timer_ringing {
             return self.stop_timer_ring();
         }
-        if matches!(self.phase, Phase::Listening | Phase::Processing) {
+        if self.phase == Phase::Listening {
             return;
         }
         if voice || self.bt.is_none() {
@@ -235,7 +252,10 @@ impl Controller {
             return;
         }
         info!("{}", messages::wake_local_answers(language(), peers));
-        if logic::command_of(&command).is_some_and(logic::command_cancels_wake) {
+        if logic::command_of(&command).is_some_and(|c| {
+            logic::command_cancels_wake(c)
+                || (c == VoiceCommand::Resume && self.can_resume_local_music())
+        }) {
             // Подтверждённый wake допускает локальный Bluetooth даже без голосового клиента.
             self.open_bluetooth_voice_window();
             self.mic.set_streaming(false);
@@ -306,6 +326,8 @@ impl Controller {
         self.stop_sent = false;
         self.listen_started_ms = now_ms();
         self.wake_dialog = !phrase.is_empty();
+        self.dialog_from_domovoy =
+            phrase.eq_ignore_ascii_case("domovoy") || phrase.to_lowercase() == "домовой";
         self.tts_url.clear();
         self.tts_played = false;
         self.clear_speech_display();
@@ -319,7 +341,7 @@ impl Controller {
             logic::WakeCue::Keep => {}
             logic::WakeCue::Sound => {
                 let sound = format!("{SOUNDS}{}", self.model.wake_sound);
-                self.player.play(Channel::Announce, vec![sound]);
+                self.player.play_earcon(sound);
             }
             logic::WakeCue::Cut => self.player.stop(Channel::Announce),
         }
@@ -523,11 +545,13 @@ impl Controller {
     fn tts_finished(&mut self, ok: bool) {
         self.send_tts_report(ok);
         let followup = self.followup;
-        if followup.should_continue(
-            ok,
-            self.st.followup_duration_s,
-            self.timer_ringing || self.mic_muted(),
-        ) {
+        if self.dialog_from_domovoy
+            && followup.should_continue(
+                ok,
+                self.st.followup_duration_s,
+                self.timer_ringing || self.mic_muted(),
+            )
+        {
             // Продолжение слушает, пока часы дочитывают предыдущий ответ.
             let display = std::mem::take(&mut self.speech_display);
             self.start_pipeline(PipelineStart::Automatic, Vec::new());
@@ -535,6 +559,7 @@ impl Controller {
             self.speech_display.followup();
             self.update_speech_number();
             if self.phase == Phase::Listening {
+                self.dialog_from_domovoy = true;
                 self.followup = followup.next_turn();
             }
             return;
@@ -593,6 +618,7 @@ impl Controller {
         self.tts_played = false;
         self.tts_url.clear();
         self.followup = logic::Followup::default();
+        self.dialog_from_domovoy = false;
         self.update_duck();
         self.arm_watchdog();
         if self.error_shown {
@@ -662,7 +688,8 @@ impl Controller {
         self.closing_earcon = true;
         self.earcon_seq += 1;
         let seq = self.earcon_seq;
-        self.play_announce(vec![path], Pending::Earcon { seq });
+        let id = self.player.play_earcon(path);
+        self.pending.insert(id, Pending::Earcon { seq });
     }
 
     pub(super) fn play_no_reply_cue(&mut self) {
@@ -925,6 +952,11 @@ impl Controller {
         paused
     }
 
+    fn can_resume_local_music(&self) -> bool {
+        self.player.state(Channel::Music) == PlayState::Paused
+            || self.bluetooth_transport_source().is_some()
+    }
+
     fn music_resume(&mut self) {
         if self.player.state(Channel::Music) == PlayState::Paused {
             self.resume_local_music();
@@ -986,13 +1018,27 @@ impl Controller {
                 .as_ref()
                 .is_some_and(|ss| ss.stream_is_current(self.audio_start))
                 && !self.bt.as_ref().is_some_and(BtHandle::playing)
+        } else if matches!(c, VoiceCommand::Next | VoiceCommand::Prev) {
+            bluetooth_action.is_some()
+                || self
+                    .sendspin
+                    .as_ref()
+                    .is_some_and(|ss| ss.stream_is_current(self.audio_start))
         } else {
             bluetooth_action.is_some()
                 || self.owns_music()
                 || (matches!(c, VoiceCommand::Louder | VoiceCommand::Quieter)
                     && self.bluetooth_playback().is_some())
         };
-        if !logic::command_allowed(c, wake, in_dialog, sounding, music_source_matches) {
+        if matches!(c, VoiceCommand::Next | VoiceCommand::Prev) && !music_source_matches {
+            info!("{}", messages::command_in_request(language(), word));
+            return;
+        }
+        let resume_paused_after_wake =
+            c == VoiceCommand::Resume && wake && self.can_resume_local_music();
+        if !resume_paused_after_wake
+            && !logic::command_allowed(c, wake, in_dialog, sounding, music_source_matches)
+        {
             if in_dialog {
                 info!("{}", messages::command_in_request(language(), word));
             } else {
@@ -1034,7 +1080,10 @@ impl Controller {
             VoiceCommand::Dislike => self.api.fire_event(EventId::VoiceCommand, "dislike"),
             VoiceCommand::Louder | VoiceCommand::Quieter => {
                 let up = c == VoiceCommand::Louder;
-                self.set_volume(pulsar_core::volume::step_alice(self.st.volume, up), true);
+                self.set_volume(
+                    pulsar_core::volume::step_alice(self.st.volume, up),
+                    true,
+                );
             }
             VoiceCommand::Next | VoiceCommand::Prev => {
                 let (t, shot) = if c == VoiceCommand::Next {

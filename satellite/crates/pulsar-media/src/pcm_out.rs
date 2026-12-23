@@ -19,7 +19,7 @@ use std::collections::VecDeque;
 use std::io::Read as _;
 use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::net::UnixStream;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -73,9 +73,13 @@ pub(crate) enum OutEvent {
 struct FeedState {
     // После EOS хвост ответа остаётся у писателя, хотя Output уже отпустил элемент.
     assist_gain: Option<Arc<AtomicU32>>,
+    /// Earcon (wake/cancel/error cue) bypasses the low-volume floor compensation on Mini 2,
+    /// using `earcon_gain` (which still respects mute and zero volume).
+    bypass_floor: bool,
     limiter: Limiter,
     data: VecDeque<u8>,
     eof: bool,
+    read_error: bool,
     cancelled: bool,
 }
 
@@ -189,6 +193,9 @@ impl Feed {
 
 enum Cmd {
     Start(u64, Arc<Feed>),
+    Pause,
+    Resume,
+    ResetCounters,
     Flush,
     Quit,
 }
@@ -202,10 +209,16 @@ struct Item {
 
 /// Owned by the GLib thread's backend.
 pub(crate) struct Output {
+    tag: &'static str,
     cmds: Sender<Cmd>,
     /// f32 bits of the channel gain the writer applies (playsink's volume would act on PCM that
     /// is already queued, up to ~2 s late).
     gain: Arc<AtomicU32>,
+    /// f32 bits of the live gain applied to earcon items (`bypass_floor = true`): 0 when muted or
+    /// volume == 0, otherwise 1.0 on hardware-master Mini 2.
+    earcon_gain: Arc<AtomicU32>,
+    /// Единый согласованный снимок слышимых медиа-кадров текущего элемента (обновляется writer-потоком).
+    played_media_frames: Arc<AtomicU64>,
     item: Option<Item>,
     thread: Option<JoinHandle<()>>,
 }
@@ -214,19 +227,28 @@ impl Output {
     /// Starts the writer thread on the model's playback PCM; `notify` runs on that thread.
     pub(crate) fn spawn(
         model: &'static Model,
+        tag: &'static str,
         notify: Box<dyn Fn(OutEvent) + Send>,
     ) -> Option<Output> {
         let (cmds, rx) = mpsc::channel();
         let gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let earcon_gain = Arc::new(AtomicU32::new(1.0f32.to_bits()));
+        let played_media_frames = Arc::new(AtomicU64::new(0));
         let w = Writer {
             model,
+            tag,
             notify,
             gain: Arc::clone(&gain),
+            earcon_gain: Arc::clone(&earcon_gain),
+            played_media_frames: Arc::clone(&played_media_frames),
+            written_media_frames: 0,
+            last_delay_frames: 0,
             scratch: Vec::new(),
             low_frames: 0,
             cur: None,
             pcm: None,
             phase: Phase::Priming,
+            paused: false,
             started: false,
             drain_deadline: None,
             pad_left: 0,
@@ -235,16 +257,23 @@ impl Output {
             silence: Vec::new(),
         };
         let thread = std::thread::Builder::new()
-            .name("announce-out".into())
+            .name(format!("{tag}-out"))
             .spawn(move || w.run(&rx))
             .inspect_err(|e| error!("{}", messages::announce_thread(language(), e)))
             .ok()?;
         Some(Output {
+            tag,
             cmds,
             gain,
+            earcon_gain,
+            played_media_frames,
             item: None,
             thread: Some(thread),
         })
+    }
+
+    pub(crate) fn set_earcon_gain(&self, v: f32) {
+        self.earcon_gain.store(v.to_bits(), Ordering::Relaxed);
     }
 
     /// Item `item` starts (any previous one is dropped); returns the fd for the fdsink.
@@ -252,6 +281,7 @@ impl Output {
         &mut self,
         item: u64,
         assist_gain: Option<Arc<AtomicU32>>,
+        bypass_floor: bool,
     ) -> Option<RawFd> {
         self.flush();
         let (src, sink_end) = UnixStream::pair()
@@ -266,13 +296,14 @@ impl Output {
         let feed = Arc::new(Feed {
             state: Mutex::new(FeedState {
                 assist_gain,
+                bypass_floor,
                 ..FeedState::default()
             }),
             space: Condvar::new(),
         });
         let reader_feed = Arc::clone(&feed);
         std::thread::Builder::new()
-            .name("announce-rd".into())
+            .name(format!("{}-rd", self.tag))
             .spawn(move || read_feed(src, &reader_feed))
             .inspect_err(|e| error!("{}", messages::announce_reader_thread(language(), e)))
             .ok()?;
@@ -294,11 +325,41 @@ impl Output {
         self.gain.store((gain as f32).to_bits(), Ordering::Relaxed);
     }
 
+    /// Pauses output: stops and closes the PCM while keeping the queued feed intact.
+    pub(crate) fn pause(&self) {
+        let _ = self.cmds.send(Cmd::Pause);
+    }
+
+    /// Resumes output from a paused state.
+    pub(crate) fn resume(&self) {
+        let _ = self.cmds.send(Cmd::Resume);
+    }
+
+    /// Слышимая длительность проигранных медиаданных текущего элемента, мс.
+    pub(crate) fn played_media_ms(&self) -> i64 {
+        let audible = self.played_media_frames.load(Ordering::Relaxed);
+        (audible * 1000 / u64::from(RATE)) as i64
+    }
+
+    /// Очищает накопленный в Feed preroll-буфер (вызывается после gst.seek на паузе перед resume).
+    pub(crate) fn discard_queued(&self) {
+        if let Some(item) = &self.item {
+            let mut st = item.feed.lock();
+            st.data.clear();
+            st.limiter = Limiter::default();
+            drop(st);
+            item.feed.space.notify_all();
+        }
+        self.played_media_frames.store(0, Ordering::Relaxed);
+        let _ = self.cmds.send(Cmd::ResetCounters);
+    }
+
     /// Drops the current item: queued PCM is discarded and the device stops at once.
     pub(crate) fn flush(&mut self) {
         if let Some(item) = self.item.take() {
             item.feed.cancel();
         }
+        self.played_media_frames.store(0, Ordering::Relaxed);
         let _ = self.cmds.send(Cmd::Flush);
     }
 }
@@ -325,7 +386,10 @@ fn read_feed(mut src: UnixStream, feed: &Feed) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 warn!("{}", messages::announce_read(language(), e));
-                break;
+                let mut st = feed.lock();
+                st.read_error = true;
+                st.eof = true;
+                return;
             }
         };
         let mut st = feed.lock();
@@ -350,8 +414,13 @@ enum Phase {
 
 struct Writer {
     model: &'static Model,
+    tag: &'static str,
     notify: Box<dyn Fn(OutEvent) + Send>,
     gain: Arc<AtomicU32>,
+    earcon_gain: Arc<AtomicU32>,
+    played_media_frames: Arc<AtomicU64>,
+    written_media_frames: u64,
+    last_delay_frames: u64,
     /// Gain-scaled PCM on its way to the device.
     scratch: Vec<u8>,
     /// Device fill below which an empty feed is a stall.
@@ -359,6 +428,7 @@ struct Writer {
     cur: Option<(u64, Arc<Feed>)>,
     pcm: Option<Pcm>,
     phase: Phase,
+    paused: bool,
     /// Started was reported for the current item.
     started: bool,
     drain_deadline: Option<Instant>,
@@ -374,7 +444,7 @@ struct Writer {
 impl Writer {
     fn run(mut self, rx: &Receiver<Cmd>) {
         loop {
-            let cmd = if self.cur.is_some() {
+            let cmd = if self.cur.is_some() && !self.paused {
                 match rx.recv_timeout(SLICE) {
                     Ok(c) => Some(c),
                     Err(RecvTimeoutError::Timeout) => None,
@@ -390,12 +460,44 @@ impl Writer {
                 loop {
                     match c {
                         Cmd::Start(item, feed) => {
-                            self.reset();
+                            self.reset(true);
                             self.cur = Some((item, feed));
                         }
-                        Cmd::Flush => self.reset(),
+                        Cmd::Pause => {
+                            self.paused = true;
+                            self.phase = Phase::Priming;
+                            self.drain_deadline = None;
+                            self.pad_left = 0;
+                            // До drop_frames фиксируем реально прозвучавшие кадры (вычитаем
+                            // непрозвучавший остаток буфера ALSA), чтобы пауза не «перематывала»
+                            // счётчик вперёд на размер буфера.
+                            if let Some(mut pcm) = self.pcm.take() {
+                                let delay = pcm
+                                    .delay()
+                                    .ok()
+                                    .filter(|&d| d >= 0)
+                                    .map(|d| (d as u64).min(self.buffer_frames as u64))
+                                    .unwrap_or(self.last_delay_frames);
+                                self.written_media_frames =
+                                    self.written_media_frames.saturating_sub(delay);
+                                self.last_delay_frames = 0;
+                                self.played_media_frames
+                                    .store(self.written_media_frames, Ordering::Relaxed);
+                                let _ = pcm.drop_frames();
+                                debug!("{}", messages::announce_closed(language()));
+                            }
+                        }
+                        Cmd::Resume => {
+                            self.paused = false;
+                        }
+                        Cmd::ResetCounters => {
+                            self.written_media_frames = 0;
+                            self.last_delay_frames = 0;
+                            self.played_media_frames.store(0, Ordering::Relaxed);
+                        }
+                        Cmd::Flush => self.reset(true),
                         Cmd::Quit => {
-                            self.reset();
+                            self.reset(true);
                             return;
                         }
                     }
@@ -407,20 +509,26 @@ impl Writer {
             }
             self.service();
         }
-        self.reset();
+        self.reset(true);
     }
 
     /// Drops the current item and stops the device at once.
-    fn reset(&mut self) {
+    fn reset(&mut self, clear_position: bool) {
         // A reader still waiting for space (the item was replaced after EOS, with the feed full)
         // must not wait forever.
         if let Some((_, feed)) = self.cur.take() {
             feed.cancel();
         }
         self.phase = Phase::Priming;
+        self.paused = false;
         self.started = false;
         self.drain_deadline = None;
         self.pad_left = 0;
+        self.last_delay_frames = 0;
+        if clear_position {
+            self.written_media_frames = 0;
+            self.played_media_frames.store(0, Ordering::Relaxed);
+        }
         if let Some(mut pcm) = self.pcm.take() {
             let _ = pcm.drop_frames();
             debug!("{}", messages::announce_closed(language()));
@@ -428,11 +536,19 @@ impl Writer {
     }
 
     fn finish(&mut self, ev: OutEvent) {
-        self.reset();
+        let keep_pos = matches!(ev, OutEvent::PlayedOut(_));
+        if keep_pos {
+            self.played_media_frames
+                .store(self.written_media_frames, Ordering::Relaxed);
+        }
+        self.reset(!keep_pos);
         (self.notify)(ev);
     }
 
     fn service(&mut self) {
+        if self.paused {
+            return;
+        }
         let Some((item, feed)) = self.cur.as_ref().map(|(g, f)| (*g, Arc::clone(f))) else {
             return;
         };
@@ -467,9 +583,12 @@ impl Writer {
                     (self.notify)(OutEvent::Started(item));
                 }
             } else if st.eof {
+                let read_err = st.read_error;
                 // Nothing left to write: play out what the device holds, if it is open.
                 drop(st);
-                if self.pcm.is_some() {
+                if read_err {
+                    self.finish(OutEvent::Failed(item));
+                } else if self.pcm.is_some() {
                     self.start_drain();
                 } else {
                     self.finish(OutEvent::PlayedOut(item));
@@ -493,16 +612,21 @@ impl Writer {
                 }
             };
             let done = st.eof && st.data.len() < FRAME_BYTES;
-            let empty =
-                st.writable(st.pcm_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)))) == 0;
+            let read_err = st.read_error;
+            let empty = st.writable(self.effective_gain(&st)) == 0;
             drop(st);
+            self.update_delay();
             if wrote {
                 feed.space.notify_all();
             }
             if done {
-                self.start_drain();
+                if read_err {
+                    self.finish(OutEvent::Failed(item));
+                } else {
+                    self.start_drain();
+                }
             } else if empty && self.fill().is_some_and(|f| f < self.low_frames) {
-                info!("{}", messages::announce_stalled(language()));
+                info!("player: [{}] {}", self.tag, messages::announce_stalled(language()));
                 self.phase = Phase::Priming;
                 if self.keep_alive().is_err() {
                     self.finish(OutEvent::Failed(item));
@@ -540,10 +664,19 @@ impl Writer {
     }
 
     /// Пишет доступные устройству кадры. Ошибка означает, что восстановить PCM не удалось.
+    fn effective_gain(&self, st: &FeedState) -> f32 {
+        let base = if st.bypass_floor {
+            f32::from_bits(self.earcon_gain.load(Ordering::Relaxed))
+        } else {
+            f32::from_bits(self.gain.load(Ordering::Relaxed))
+        };
+        st.pcm_gain(base)
+    }
+
     fn write(&mut self, st: &mut FeedState) -> Result<bool, ()> {
         let mut wrote = false;
         loop {
-            let gain = st.pcm_gain(f32::from_bits(self.gain.load(Ordering::Relaxed)));
+            let gain = self.effective_gain(st);
             let frames = st.writable(gain);
             if frames == 0 {
                 return Ok(wrote);
@@ -600,11 +733,28 @@ impl Writer {
                         st.limiter = Limiter::default();
                     }
                     st.data.drain(..w * FRAME_BYTES);
+                    self.written_media_frames = self.written_media_frames.saturating_add(w as u64);
                     wrote = true;
                 }
-                Err(e) => self.recover(e)?,
+                Err(e) => {
+                    self.last_delay_frames = 0;
+                    self.recover(e)?;
+                }
             }
         }
+    }
+
+    fn update_delay(&mut self) {
+        let delay = self
+            .pcm
+            .as_mut()
+            .and_then(|pcm| pcm.delay().ok())
+            .filter(|&d| d >= 0)
+            .map(|d| (d as u64).min(self.buffer_frames as u64))
+            .unwrap_or(0);
+        self.last_delay_frames = delay;
+        let audible = self.written_media_frames.saturating_sub(delay);
+        self.played_media_frames.store(audible, Ordering::Relaxed);
     }
 
     fn start_drain(&mut self) {
@@ -632,16 +782,36 @@ impl Writer {
                 Err(_) => break,
             }
         }
-        let played = match pcm.delay() {
-            Ok(d) => self.pad_left == 0 && d <= 0,
-            // Ran dry (xrun): nothing left to play.
-            Err(_) => true,
-        };
-        if played || self.drain_deadline.is_some_and(|t| Instant::now() >= t) {
-            if !played {
-                warn!("{}", messages::announce_timeout(language()));
+        let drain_res = match pcm.delay() {
+            Ok(d) => {
+                let d_clamped = if d > 0 {
+                    (d as u64).min(self.buffer_frames as u64)
+                } else {
+                    0
+                };
+                self.last_delay_frames = d_clamped;
+                // Пока доигрывается хвост трека, обновляем слышимую позицию.
+                let media_left = d_clamped.saturating_sub((PAD_FRAMES - self.pad_left) as u64);
+                let audible = self.written_media_frames.saturating_sub(media_left);
+                self.played_media_frames.store(audible, Ordering::Relaxed);
+                Ok(self.pad_left == 0 && d <= 0)
             }
-            self.finish(OutEvent::PlayedOut(item));
+            // Ожидаемый xrun / suspend: буфер доигран. Прочие ошибки ALSA считаем отказом вывода.
+            Err(e) if e == -libc::EPIPE || e == -libc::ESTRPIPE => Ok(true),
+            Err(_) => Err(()),
+        };
+        match drain_res {
+            Ok(true) => self.finish(OutEvent::PlayedOut(item)),
+            Err(()) => {
+                warn!("{}", messages::announce_timeout(language()));
+                self.finish(OutEvent::Failed(item));
+            }
+            Ok(false) => {
+                if self.drain_deadline.is_some_and(|t| Instant::now() >= t) {
+                    warn!("{}", messages::announce_timeout(language()));
+                    self.finish(OutEvent::Failed(item));
+                }
+            }
         }
     }
 
@@ -841,5 +1011,20 @@ mod tests {
         assert_eq!(st.writable(4.0), 1);
         st.limiter.plan(&st.data, 4.0);
         assert!(scale(i16::MAX, st.limiter.level(0)).abs_diff(29204) <= 1);
+    }
+
+    #[test]
+    fn bypass_floor_respects_mute_zero_even_with_max_assist_gain() {
+        let assist = Arc::new(AtomicU32::new(10.0_f32.powf(12.0 / 20.0).to_bits()));
+        let mut st = FeedState::default();
+        st.bypass_floor = true;
+        st.assist_gain = Some(Arc::clone(&assist));
+        // earcon_gain = 0.0 (mute / volume 0%) MUST produce exact 0.0 PCM even at +12 dB.
+        assert_eq!(st.pcm_gain(0.0), 0.0);
+        assert_eq!(scale(i16::MAX, st.pcm_gain(0.0)), 0);
+        // Active speech with -12 dB whisper gain reduces to ~0.251x.
+        assist.store(10.0_f32.powf(-12.0 / 20.0).to_bits(), Ordering::Relaxed);
+        let whisper = st.pcm_gain(1.0);
+        assert!((whisper - 0.25118864).abs() < 1e-4, "whisper={whisper}");
     }
 }

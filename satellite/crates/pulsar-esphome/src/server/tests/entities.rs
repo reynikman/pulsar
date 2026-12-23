@@ -28,6 +28,8 @@ fn selftest(compilation_time: &str) -> (DeviceIdentity, ApiConfig) {
     };
     let cfg = ApiConfig {
         wake_words: vec![ww("alisa", "Алиса"), ww("yandex", "Яндекс")],
+
+        wake_engines: Vec::new(),
         active_wake_words: s(&["alisa"]),
         light_effects: s(&["Rainbow", "Pulse"]),
         clock_faces: s(&["None", "Smiley"]),
@@ -1337,9 +1339,11 @@ async fn mini_has_no_clock_lux_mute_case_or_button_entities() {
             }
             // Включая сервис led_show; нет часов, Lux, аппаратного MUTE, цвета корпуса и
             // Button. Язык станции и звук ожидания доступны и без часов.
-            assert_eq!(keys.len(), 23, "keys: {keys:?}");
+            assert_eq!(keys.len(), 25, "keys: {keys:?}");
             assert!(keys.contains(&45));
             assert!(keys.contains(&44));
+            assert!(keys.contains(&key::TEXT_MUSIC_STATUS));
+            assert!(keys.contains(&key::ACTION_MEDIA_SEEK));
             assert!(keys.contains(&key::SELECT_THINKING_SOUND));
             assert!(keys.contains(&key::NUMBER_FOLLOWUP_DURATION));
             assert!(keys.contains(&key::NUMBER_COMMAND_OFFSET));
@@ -2080,4 +2084,122 @@ async fn wake_sound_and_colon_blink_switches_are_config_and_replay_both_states()
             })
             .await;
     }
+}
+
+#[tokio::test]
+async fn media_seek_action_and_music_status_sensor_round_trip() {
+    local()
+        .run_until(async {
+            let (id, cfg) = selftest("now");
+            let (h, mut rx, port) = start_with(id, cfg);
+            let mut p = Peer::connect(port).await;
+            p.hello("HA").await;
+            event(&mut rx).await;
+
+            p.send(msg::LIST_ENTITIES_REQ, &Writer::new()).await;
+            let mut found_text = false;
+            let mut found_action = false;
+            let mut keys = std::collections::HashSet::new();
+            loop {
+                let (t, m) = p.recv().await.unwrap();
+                if t == msg::LIST_DONE {
+                    break;
+                }
+                if t == msg::LIST_SERVICES {
+                    let k = field(&m, 2).unwrap().u32();
+                    if k == key::ACTION_MEDIA_SEEK {
+                        found_action = true;
+                        assert_eq!(field(&m, 1).unwrap().str(), "media_seek");
+                        let mut r = Reader::new(&m);
+                        let mut arg_names = Vec::new();
+                        while let Some(f) = r.next() {
+                            if f.num == 3 {
+                                arg_names.push(field(f.data, 1).unwrap().str());
+                            }
+                        }
+                        assert_eq!(arg_names, ["mode", "value_ms", "request_id", "playback_id"]);
+                    }
+                    continue;
+                }
+                assert!(
+                    keys.insert(field(&m, 2).unwrap().u32()),
+                    "duplicate entity key"
+                );
+                if t == msg::LIST_TEXT_SENSOR && field(&m, 2).unwrap().u32() == key::TEXT_MUSIC_STATUS {
+                    found_text = true;
+                    assert_eq!(field(&m, 1).unwrap().str(), "music_status");
+                    assert_eq!(field(&m, 3).unwrap().str(), "Music status");
+                    assert_eq!(field(&m, 7).unwrap().u32(), 2); // DIAGNOSTIC
+                }
+            }
+            assert!(found_text, "Music status text sensor must be listed");
+            assert!(found_action, "media_seek action must be listed");
+
+            // Subscribe and publish status
+            p.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            p.sync().await;
+
+            let payload = r#"{"v":1,"b":"abcd","q":1,"p":42,"s":"playing","pos":12345,"dur":180000,"sk":true}"#;
+            h.publish_text_sensor(TextSensorId::MusicStatus, payload);
+            let pushed = p.sync().await;
+            let (_, m) = pushed
+                .iter()
+                .find(|(t, m)| *t == msg::TEXT_SENSOR_STATE && state_key(m) == Some(key::TEXT_MUSIC_STATUS))
+                .expect("pushed Music status state");
+            assert_eq!(field(m, 2).unwrap().str(), payload);
+
+            // Second client receives replayed state on subscribe
+            let mut second = Peer::connect(port).await;
+            second.hello("HA2").await;
+            event(&mut rx).await;
+            second.send(msg::SUBSCRIBE_STATES_REQ, &Writer::new()).await;
+            let replayed = second.sync().await;
+            let (_, m2) = replayed
+                .iter()
+                .find(|(t, m)| *t == msg::TEXT_SENSOR_STATE && state_key(m) == Some(key::TEXT_MUSIC_STATUS))
+                .expect("replayed Music status state");
+            assert_eq!(field(m2, 2).unwrap().str(), payload);
+
+            // Execute media_seek with 4 args (signed sint value_ms = -30000, string playback_id)
+            let build_seek = |mode: &str, value_ms: i32, req_id: &str, pb_id: &str| {
+                let mut w = Writer::new();
+                w.u32(1, key::ACTION_MEDIA_SEEK, false);
+                let mut a1 = Writer::new();
+                a1.str(4, mode, true);
+                w.msg(2, &a1);
+                let mut a2 = Writer::new();
+                a2.u32(5, ((value_ms << 1) ^ (value_ms >> 31)) as u32, true);
+                w.msg(2, &a2);
+                let mut a3 = Writer::new();
+                a3.str(4, req_id, true);
+                w.msg(2, &a3);
+                let mut a4 = Writer::new();
+                a4.str(4, pb_id, true);
+                w.msg(2, &a4);
+                w
+            };
+
+            p.send(msg::EXECUTE_SERVICE_REQ, &build_seek("rel", -30000, "req-1", "42")).await;
+            assert_eq!(
+                drain(&mut p, &mut rx).await,
+                [ApiEvent::MediaSeek {
+                    mode: "rel".into(),
+                    value_ms: -30000,
+                    request_id: "req-1".into(),
+                    playback_id: "42".into(),
+                }]
+            );
+
+            // Wrong arg count (3 instead of 4) is dropped
+            let mut bad = Writer::new();
+            bad.u32(1, key::ACTION_MEDIA_SEEK, false);
+            for s in ["abs", "0", "req-2"] {
+                let mut a = Writer::new();
+                a.str(4, s, true);
+                bad.msg(2, &a);
+            }
+            p.send(msg::EXECUTE_SERVICE_REQ, &bad).await;
+            assert!(drain(&mut p, &mut rx).await.is_empty());
+        })
+        .await;
 }

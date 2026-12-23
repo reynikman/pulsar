@@ -195,6 +195,12 @@ impl Echo {
                 seconds,
             } => println!("HOOK led_show '{effect}' '{color}' {seconds}"),
             ApiEvent::Bt { action } => println!("HOOK bt '{action}'"),
+            ApiEvent::MediaSeek {
+                mode,
+                value_ms,
+                request_id,
+                playback_id,
+            } => println!("HOOK media_seek {mode} {value_ms} req={request_id} play={playback_id}"),
             ApiEvent::Time { epoch, posix_tz } => {
                 println!("HOOK time epoch={epoch} tz='{posix_tz}'")
             }
@@ -306,6 +312,8 @@ async fn run(port: u16, name: String, run_s: i64, key_path: Option<PathBuf>) -> 
     let strings = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect();
     let cfg = ApiConfig {
         wake_words: vec![ww("alisa", "Алиса"), ww("yandex", "Яндекс")],
+
+        wake_engines: Vec::new(),
         active_wake_words: strings(&["alisa"]),
         light_effects: strings(&["Rainbow", "Pulse"]),
         clock_faces: strings(&["None", "Smiley"]),

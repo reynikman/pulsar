@@ -109,6 +109,8 @@ enum Tk {
     /// Exit after an installed update.
     UpdateExit,
     SpeechNumber,
+    /// Периодический опрос слышимой позиции канала Music (15 с) для диагностического сенсора HA.
+    MusicTelemetry,
 }
 
 /// What a `play()` was for: the C++ completion callback and the values it captured.
@@ -180,6 +182,10 @@ pub struct Controller {
     exit: Option<ExitReason>,
     /// TZ last given to libc ("" = none yet).
     applied_tz: String,
+    /// Whether the OWW models are installed on this station.
+    oww_ready: bool,
+    /// The wake engine actually driving detection (`st.wake_engine` is the saved choice).
+    wake_engine: String,
 
     phase: Phase,
     /// Start of the current LISTENING phase (commands window).
@@ -221,6 +227,8 @@ pub struct Controller {
     /// when nothing plays here, and that report is still to be sent (`send_tts_report`).
     tts_report_owed: bool,
     followup: logic::Followup,
+    /// Only dialogs initiated by the "Домовой" wake word may reopen the mic for multi-turn follow-up.
+    dialog_from_domovoy: bool,
     /// An HA announcement (assist or media player) plays on ANNOUNCE.
     announcing: bool,
     ducked: bool,
@@ -267,6 +275,9 @@ pub struct Controller {
     // Один id действует и для первого Playing, и для подтверждённых Resume.
     music_play_id: Option<PlayId>,
     sendspin_pairing_prompt: bool,
+    boot_id: String,
+    music_status_seq: u64,
+    music_status_json: String,
 }
 
 fn read_line(path: &str) -> String {
@@ -351,6 +362,9 @@ impl Controller {
         let wake_dirs = initial.map(model_dir).collect();
         let case_colors = pulsar_hw::case_colors();
         let dir = logic::state_dir(state_path.as_os_str());
+        // Offered only when the models are installed: a confirmed choice that cannot detect is
+        // worse than no choice at all; the saved choice itself is left alone (in-memory fallback).
+        let oww_ready = pulsar_audio::oww::available(Path::new(pulsar_audio::oww::DIR));
         let strings = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let with_none = |l: Vec<String>| std::iter::once("None".to_owned()).chain(l).collect();
         // Opened before the entity list: the Clock auto brightness switch exists only when the
@@ -384,6 +398,11 @@ impl Controller {
         let cfg = ApiConfig {
             wake_words: wake_names.into_iter().map(wake_word_info).collect(),
             active_wake_words: Vec::new(),
+            wake_engines: if oww_ready {
+                strings(&["yandex", "oww"])
+            } else {
+                strings(&["yandex"])
+            },
             light_effects: strings(pulsar_hw::effect_names(model.led_layout)),
             clock_faces: with_none(strings(pulsar_clock::face_names())),
             music_styles: strings(pulsar_hw::music_styles()),
@@ -461,6 +480,10 @@ impl Controller {
         st.volume = volume;
         // Changes made while starting are written like any other (StateFile, 1 s later).
         let mut changed = false;
+        let wake_engine = logic::effective_engine(&st.wake_engine, oww_ready).to_owned();
+        if wake_engine != st.wake_engine {
+            warn!("wake engine oww is not installed here; using yandex");
+        }
         if migrated {
             info!(
                 "{}",
@@ -468,7 +491,8 @@ impl Controller {
             );
             changed = true;
         }
-        mixer.set_volume(st.volume);
+        let (hw_vol, eff_gain) = pulsar_core::volume::mini2_volume_split(model, st.volume);
+        mixer.set_volume(hw_vol);
         mixer.set_muted(st.muted);
         if !st.led_case_color.is_empty() {
             // After the volume: the write covers it too.
@@ -522,7 +546,11 @@ impl Controller {
             model,
             port: ports.sendspin,
         };
-        let master = pulsar_core::volume::master_gain(model, st.volume);
+        let master = if st.muted || st.volume <= 0.0 {
+            0.0
+        } else {
+            eff_gain
+        };
         let (sendspin, sendspin_rx) =
             match pulsar_sendspin::spawn(ss_cfg, st.volume, st.muted, master) {
                 Ok((h, rx)) => (Some(h), Some(rx)),
@@ -637,6 +665,8 @@ impl Controller {
             pending: HashMap::new(),
             exit: None,
             applied_tz,
+            oww_ready,
+            wake_engine,
             phase: Phase::Idle,
             listen_started_ms: 0,
             wake_dialog: false,
@@ -664,6 +694,7 @@ impl Controller {
             thinking: thinking::ThinkingSound::default(),
             tts_report_owed: false,
             followup: logic::Followup::default(),
+            dialog_from_domovoy: false,
             announcing: false,
             ducked: false,
             closing_earcon: false,
@@ -698,6 +729,20 @@ impl Controller {
             audio_start: 0,
             music_play_id: None,
             sendspin_pairing_prompt: false,
+            boot_id: {
+                let mut buf = [0u8; 4];
+                let ok = std::fs::File::open("/dev/urandom")
+                    .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+                    .is_ok();
+                let v = if ok {
+                    u32::from_ne_bytes(buf)
+                } else {
+                    ((now_ms() as u64) ^ (u64::from(std::process::id()) << 16)) as u32
+                };
+                format!("{v:08x}")
+            },
+            music_status_seq: 0,
+            music_status_json: String::new(),
         };
         // The rest of the C++ start(), in its order: every call below only queues commands to
         // the services, which run once `run` is awaited.
@@ -832,6 +877,12 @@ impl Controller {
             // exit 0: supervise.sh starts the new binary
             Tk::UpdateExit => self.exit = Some(ExitReason::Updated),
             Tk::SpeechNumber => self.update_speech_number(),
+            Tk::MusicTelemetry => {
+                if self.player.state(Channel::Music) == PlayState::Playing {
+                    self.player.poll_music_telemetry();
+                    self.timers.set(Tk::MusicTelemetry, 15_000);
+                }
+            }
         }
     }
 
@@ -851,6 +902,7 @@ impl Controller {
                     if order > self.audio_start {
                         self.local_music_takes_audio(order);
                     }
+                    self.timers.set(Tk::MusicTelemetry, 15_000);
                 }
                 self.publish_media();
             }
@@ -858,15 +910,23 @@ impl Controller {
             PlayerEvent::State(ch, s) => {
                 if ch == Channel::Music {
                     match s {
-                        PlayState::Paused => self.music_paused_ms = Some(now_ms()),
+                        PlayState::Paused => {
+                            self.music_paused_ms = Some(now_ms());
+                            self.timers.cancel(Tk::MusicTelemetry);
+                        }
                         // HA media took the speaker: an ended Sendspin stream is not this
                         // station's music any more, whichever of the two events came first.
-                        PlayState::Loading | PlayState::Playing => self.sendspin_ended_ms = None,
-                        _ => {}
+                        PlayState::Loading => self.sendspin_ended_ms = None,
+                        PlayState::Playing => {
+                            self.sendspin_ended_ms = None;
+                            self.timers.set(Tk::MusicTelemetry, 15_000);
+                        }
+                        _ => self.timers.cancel(Tk::MusicTelemetry),
                     }
                 }
                 self.publish_media();
             }
+            PlayerEvent::MusicTelemetry(t) => self.publish_music_status(&t),
             PlayerEvent::Done { id, outcome } => {
                 if self
                     .thinking
@@ -987,5 +1047,7 @@ impl Controller {
 
     fn update_detection(&self) {
         self.mic.set_detection(!self.mic_muted());
+        // The engine choice is persisted; apply it on start and whenever detection is restored.
+        self.mic.set_oww(self.wake_engine == "oww");
     }
 }

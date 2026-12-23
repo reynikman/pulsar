@@ -347,6 +347,14 @@ impl Server {
                 &self.cfg.clock_music_styles,
                 m::select_clock_music,
             ),
+            key::SELECT_WAKE_ENGINE => (
+                SelectId::WakeEngine,
+                &self.cfg.wake_engines,
+                (|l| match l {
+                    Language::Ru => "движок активации",
+                    Language::En => "wake engine",
+                }) as fn(Language) -> &'static str,
+            ),
             key::SELECT_CLOCK_FORMAT => (
                 SelectId::ClockFormat,
                 &self.cfg.clock_formats,
@@ -393,8 +401,8 @@ impl Server {
             i: i32,
         }
         let mut k = 0;
-        // Only the first three are kept: no action takes more, and the count decides.
-        let mut args: Vec<Arg<'_>> = Vec::with_capacity(3);
+        // Максимум 4 аргумента (media_seek: mode, value_ms, request_id, playback_id).
+        let mut args: Vec<Arg<'_>> = Vec::with_capacity(4);
         let mut n_args = 0usize;
         let mut bt_valid = true;
         while let Some(f) = r.next() {
@@ -422,21 +430,43 @@ impl Server {
             }
             bt_valid &= !ar.error();
             n_args += 1;
-            if args.len() < 3 {
+            if args.len() < 4 {
                 args.push(a);
             }
         }
         let want = match k {
+            key::ACTION_MEDIA_SEEK => 4,
             key::ACTION_LED_SHOW => 3,
             key::ACTION_BT => 1,
             _ => 2,
         };
         if !matches!(
             k,
-            key::ACTION_CLOCK_TEXT | key::ACTION_CLOCK_FACE | key::ACTION_LED_SHOW | key::ACTION_BT
+            key::ACTION_CLOCK_TEXT
+                | key::ACTION_CLOCK_FACE
+                | key::ACTION_LED_SHOW
+                | key::ACTION_BT
+                | key::ACTION_MEDIA_SEEK
         ) || n_args != want
         {
             warn!("{}", m::bad_action(language(), k, n_args));
+            return;
+        }
+        if k == key::ACTION_MEDIA_SEEK {
+            if !r.error()
+                && let (Ok(mode), Ok(request_id), Ok(playback_id)) = (
+                    std::str::from_utf8(args[0].s),
+                    std::str::from_utf8(args[2].s),
+                    std::str::from_utf8(args[3].s),
+                )
+            {
+                self.emit(ApiEvent::MediaSeek {
+                    mode: mode.to_owned(),
+                    value_ms: args[1].i,
+                    request_id: request_id.to_owned(),
+                    playback_id: playback_id.to_owned(),
+                });
+            }
             return;
         }
         if k == key::ACTION_BT {

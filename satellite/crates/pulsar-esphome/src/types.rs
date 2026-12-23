@@ -42,6 +42,8 @@ pub struct ApiConfig {
     pub wake_words: Vec<WakeWordInfo>,
     /// Initially active ids.
     pub active_wake_words: Vec<String>,
+    /// Select «Wake engine» options: the firmware spotter and OpenWakeWord.
+    pub wake_engines: Vec<String>,
     /// Эффекты лампы («Ring» или «Panel» — по `led_layout`), кроме "None".
     pub light_effects: Vec<String>,
     /// Select «Clock face» options, "None" first.
@@ -98,6 +100,7 @@ impl Default for ApiConfig {
             clock_music_styles: Vec::new(),
             clock_formats: Vec::new(),
             station_languages: Vec::new(),
+            wake_engines: Vec::new(),
             zigbee_modes: Vec::new(),
             bluetooth: false,
             has_clock: true,
@@ -379,6 +382,7 @@ pub enum SelectId {
     ClockFormat = 6,
     Language = 7,
     ThinkingSound = 8,
+    WakeEngine = 9,
 }
 
 #[repr(u32)]
@@ -393,6 +397,7 @@ pub enum ButtonId {
 pub enum TextSensorId {
     Zigbee = 1,
     Bluetooth = 2,
+    MusicStatus = 3,
 }
 
 /// User-defined actions; arguments (text | face, seconds).
@@ -490,6 +495,14 @@ pub enum ApiEvent {
     /// при `ApiConfig::bluetooth`.
     Bt {
         action: String,
+    },
+    /// Действие `media_seek`: перемотка канала Music (mode = absolute|relative, value_ms,
+    /// request_id, playback_id).
+    MediaSeek {
+        mode: String,
+        value_ms: i32,
+        request_id: String,
+        playback_id: String,
     },
     /// Time from HA (GetTimeResponse); `posix_tz` is a POSIX TZ string (e.g. "MSK-3"), may be
     /// empty.

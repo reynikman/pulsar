@@ -12,6 +12,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_void};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
@@ -95,6 +96,49 @@ pub enum PlayOutcome {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SeekMode {
+    Absolute,
+    Relative,
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EndReason {
+    None,
+    Eos,
+    Stopped,
+    Replaced,
+    Error,
+}
+
+impl EndReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndReason::None => "",
+            EndReason::Eos => "eos",
+            EndReason::Stopped => "stopped",
+            EndReason::Replaced => "replaced",
+            EndReason::Error => "error",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MusicTelemetry {
+    pub play_id: u64,
+    pub state: PlayState,
+    pub seeking: bool,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub seekable: bool,
+    pub end_reason: EndReason,
+    pub last_seek_req: String,
+    pub last_seek_ok: bool,
+    pub last_seek_err: &'static str,
+    pub last_seek_pos_ms: i64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum PlayerEvent {
     State(Channel, PlayState),
     /// Подтверждённый старт или возобновление Music, с порядком фронта на потоке GLib.
@@ -112,6 +156,8 @@ pub enum PlayerEvent {
         id: PlayId,
         outcome: PlayOutcome,
     },
+    /// Снимок состояния канала Music для диагностического сенсора и подтверждения seek.
+    MusicTelemetry(MusicTelemetry),
 }
 
 // GstPlayFlags: AUDIO | SOFT_VOLUME (no video/text/visualisation). BUFFERING (1 << 8) is left out
@@ -147,12 +193,14 @@ pub(crate) enum Msg {
     Eos,
     Error(ErrorInfo),
     Warning(String),
+    #[allow(dead_code, reason = "ignored because both channels use pcm_out")]
     Buffering(i32),
     /// Of the pipeline itself; `new` is the GstState reached.
     StateChanged {
         new: i32,
     },
     ClockLost,
+    DurationChanged,
     Other,
 }
 
@@ -272,8 +320,11 @@ pub(crate) trait Backend: Send {
     fn set_state(&mut self, ch: Channel, s: GstState) -> bool;
     fn set_uri(&mut self, ch: Channel, uri: &str);
     fn set_volume(&mut self, ch: Channel, v: f64);
+    fn set_earcon_gain(&mut self, _v: f32) {}
     /// ns; None without gst_element_query_position or when the query fails.
     fn query_position(&mut self, ch: Channel) -> Option<i64>;
+    /// Длительность в нс; None для live-потоков или при ошибке запроса.
+    fn query_duration(&mut self, ch: Channel) -> Option<i64>;
     /// Whether gst_element_seek_simple exists.
     fn can_seek(&self) -> bool;
     fn seek(&mut self, ch: Channel, pos_ns: i64) -> bool;
@@ -283,16 +334,28 @@ pub(crate) trait Backend: Send {
     fn now_ms(&self) -> i64;
     /// The pipeline's address (message sources are compared with it).
     fn element(&self, ch: Channel) -> *const c_void;
-    /// ANNOUNCE: item `item` of the PCM output starts (the pipeline is in NULL); false when its
-    /// output could not be set up.
-    fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool;
-    /// ANNOUNCE reached EOS and its pipeline is in NULL: the output plays the rest, then reports
+    /// PCM output: item `item` starts (the pipeline is in NULL); false when its output could not
+    /// be set up.
+    fn out_begin(
+        &mut self,
+        ch: Channel,
+        item: u64,
+        assist_gain: Option<Arc<AtomicU32>>,
+        bypass_floor: bool,
+    ) -> bool;
+    /// Channel reached EOS and its pipeline is in NULL: the output plays the rest, then reports
     /// PlayedOut.
-    fn out_end(&mut self);
-    /// ANNOUNCE's pipeline is in NULL: the output drops the current item and stops at once.
-    fn out_flush(&mut self);
-    /// MUSIC's pipeline reached PLAYING: its alsasink has the device open.
-    fn music_playing(&mut self);
+    fn out_end(&mut self, ch: Channel);
+    /// Channel's pipeline is in NULL: the output drops the current item and stops at once.
+    fn out_flush(&mut self, ch: Channel);
+    /// Channel paused: stops and closes the PCM while keeping the queued feed intact.
+    fn out_pause(&mut self, ch: Channel);
+    /// Channel resumed from pause.
+    fn out_resume(&mut self, ch: Channel);
+    /// Слышимая длительность проигранных медиаданных текущего элемента, мс.
+    fn out_played_ms(&self, ch: Channel) -> i64;
+    /// Сброс накопленного preroll-буфера Feed после gst.seek перед выходом из паузы.
+    fn out_discard_queued(&self, ch: Channel);
 }
 
 struct PendingPlay {
@@ -412,6 +475,29 @@ struct Chan {
     started_ms: i64,
     /// Position to seek to once a retried url has prerolled.
     resume_ns: i64,
+    /// Целевая позиция активной пользовательской перемотки (отдельно от сетевого retry).
+    seek_target_ns: i64,
+    /// Базовая позиция в мс от начала текущего трека (0 при старте, target_ms после seek).
+    seek_base_ms: i64,
+    /// Длительность текущего элемента в мс (-1 если неизвестна / live).
+    duration_ms: i64,
+    /// Идёт переоткрытие пайплайна для перемотки (play_id сохраняется, MediaState не уходит в Idle).
+    seeking: bool,
+    /// После EOS: пайплайн в NULL, PCM-выход доигрывает хвост до PlayedOut.
+    draining: bool,
+    /// Позиция до начала seek (для восстановления при ошибке после flush).
+    seek_prev_ms: i64,
+    /// Идентификатор текущей операции seek.
+    seek_req_id: String,
+    /// Ограниченный кэш дедупликации seek текущего play_id (request_id, ok, err, pos_ms).
+    seek_cache: VecDeque<(String, bool, &'static str, i64)>,
+    /// Последний завершённый запрос seek (для отчёта в HA).
+    last_seek_req: String,
+    last_seek_ok: bool,
+    last_seek_err: &'static str,
+    last_seek_pos_ms: i64,
+    /// Явная причина завершения последнего элемента.
+    end_reason: EndReason,
     /// GLib timeout of a pending retry.
     retry_src: u32,
     gain_cur: f64,
@@ -435,6 +521,19 @@ impl Chan {
             retries: 0,
             started_ms: 0,
             resume_ns: 0,
+            seek_target_ns: 0,
+            seek_base_ms: 0,
+            duration_ms: -1,
+            seeking: false,
+            draining: false,
+            seek_prev_ms: 0,
+            seek_req_id: String::new(),
+            seek_cache: VecDeque::new(),
+            last_seek_req: String::new(),
+            last_seek_ok: false,
+            last_seek_err: "",
+            last_seek_pos_ms: -1,
+            end_reason: EndReason::None,
             retry_src: 0,
             gain_cur: 1.0,
             gain_target: 1.0,
@@ -448,8 +547,8 @@ pub(crate) struct Machine {
     backend: Box<dyn Backend>,
     shared: Arc<Shared>,
     chans: [Chan; 2],
-    /// Last ANNOUNCE output item.
-    out_gen: u64,
+    /// Last PCM output item per channel.
+    out_gen: [u64; 2],
 }
 
 impl Machine {
@@ -458,7 +557,7 @@ impl Machine {
             backend,
             shared,
             chans: [Chan::new(), Chan::new()],
-            out_gen: 0,
+            out_gen: [0; 2],
         }
     }
 
@@ -499,13 +598,15 @@ impl Machine {
     fn halt(&mut self, ch: Channel, failed: bool) {
         self.cancel_retry(ch);
         self.backend.set_state(ch, GstState::Null);
-        if ch == Channel::Announce {
-            self.backend.out_flush();
-        }
+        self.backend.out_flush(ch);
         let c = &mut self.chans[ch.index()];
         c.out_gen = 0;
         c.active = false;
         c.buffering = false;
+        c.seeking = false;
+        c.draining = false;
+        c.seek_target_ns = 0;
+        c.seek_req_id.clear();
         c.urls.clear();
         if failed {
             self.set_state(ch, PlayState::Error);
@@ -514,6 +615,9 @@ impl Machine {
     }
 
     fn finish(&mut self, ch: Channel, ok: bool) {
+        if ch == Channel::Music {
+            self.chans[ch.index()].end_reason = if ok { EndReason::Eos } else { EndReason::Error };
+        }
         self.halt(ch, !ok);
         let item = self.chans[ch.index()].item;
         let outcome = if ok {
@@ -522,12 +626,216 @@ impl Machine {
             PlayOutcome::Failed
         };
         self.shared.complete(ch, item, outcome);
+        if ch == Channel::Music {
+            self.emit_music_telemetry();
+        }
+    }
+
+    fn audible_position_ms(&self, ch: Channel) -> i64 {
+        let c = &self.chans[ch.index()];
+        if !c.active {
+            return -1;
+        }
+        if c.seeking {
+            return c.seek_prev_ms;
+        }
+        let pos = c
+            .seek_base_ms
+            .saturating_add(self.backend.out_played_ms(ch))
+            .max(0);
+        if c.duration_ms > 0 {
+            pos.min(c.duration_ms)
+        } else {
+            pos
+        }
+    }
+
+    fn emit_music_telemetry(&self) {
+        let c = &self.chans[Channel::Music.index()];
+        let state = self.shared.state(Channel::Music);
+        let pos = self.audible_position_ms(Channel::Music);
+        let seekable = c.active && self.backend.can_seek() && c.duration_ms > 0;
+        self.shared
+            .send(PlayerEvent::MusicTelemetry(MusicTelemetry {
+                play_id: c.item.0,
+                state,
+                seeking: c.seeking,
+                position_ms: pos,
+                duration_ms: c.duration_ms,
+                seekable,
+                end_reason: c.end_reason,
+                last_seek_req: c.last_seek_req.clone(),
+                last_seek_ok: c.last_seek_ok,
+                last_seek_err: c.last_seek_err,
+                last_seek_pos_ms: c.last_seek_pos_ms,
+            }));
+    }
+
+    fn is_valid_seek_req_id(req: &str) -> bool {
+        req.is_empty()
+            || (req.len() <= 24
+                && req
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+    }
+
+    fn cache_seek_result(&mut self, request_id: String, ok: bool, err: &'static str, pos_ms: i64) {
+        let c = &mut self.chans[Channel::Music.index()];
+        if !request_id.is_empty() {
+            c.seek_cache.retain(|(id, _, _, _)| id != &request_id);
+            if c.seek_cache.len() >= 16 {
+                c.seek_cache.pop_front();
+            }
+            c.seek_cache.push_back((request_id.clone(), ok, err, pos_ms));
+        }
+        c.last_seek_req = request_id;
+        c.last_seek_ok = ok;
+        c.last_seek_err = err;
+        c.last_seek_pos_ms = pos_ms;
+    }
+
+    fn record_seek_error(&mut self, request_id: String, err: &'static str) {
+        let pos = self.audible_position_ms(Channel::Music);
+        let c = &mut self.chans[Channel::Music.index()];
+        c.last_seek_req = request_id;
+        c.last_seek_ok = false;
+        c.last_seek_err = err;
+        c.last_seek_pos_ms = pos;
+        self.emit_music_telemetry();
+    }
+
+    fn seek_music(
+        &mut self,
+        mode: SeekMode,
+        value_ms: i64,
+        request_id: String,
+        playback_id: String,
+    ) {
+        if !Self::is_valid_seek_req_id(&request_id) {
+            warn!("pulsar-media: rejected invalid seek request_id");
+            return;
+        }
+        let i = Channel::Music.index();
+        if !self.chans[i].active || self.chans[i].urls.is_empty() {
+            self.record_seek_error(request_id, "no_media");
+            return;
+        }
+        // Сначала проверяем playback_id, чтобы чужой трек никогда не получил кэш от старого.
+        if !playback_id.is_empty() && playback_id != self.chans[i].item.0.to_string() {
+            self.record_seek_error(request_id, "stale_playback");
+            return;
+        }
+        // Повтор выполняющегося запроса не возвращает противоречивый busy: переизлучаем seeking.
+        if self.chans[i].seeking
+            && !request_id.is_empty()
+            && self.chans[i].seek_req_id == request_id
+        {
+            self.emit_music_telemetry();
+            return;
+        }
+        // Дедупликация по ограниченному кэшу текущего play_id.
+        if !request_id.is_empty()
+            && let Some((id, ok, err, pos_ms)) = self.chans[i]
+                .seek_cache
+                .iter()
+                .find(|(id, _, _, _)| id == &request_id)
+                .cloned()
+        {
+            let c = &mut self.chans[i];
+            c.last_seek_req = id;
+            c.last_seek_ok = ok;
+            c.last_seek_err = err;
+            c.last_seek_pos_ms = pos_ms;
+            self.emit_music_telemetry();
+            return;
+        }
+        if self.chans[i].seeking {
+            self.record_seek_error(request_id, "busy");
+            return;
+        }
+        if mode == SeekMode::Invalid {
+            self.record_seek_error(request_id, "invalid_mode");
+            return;
+        }
+        if self.chans[i].duration_ms <= 0
+            && let Some(dur_ns) = self.backend.query_duration(Channel::Music)
+        {
+            self.chans[i].duration_ms = dur_ns / 1_000_000;
+        }
+        let dur_ms = self.chans[i].duration_ms;
+        if !self.backend.can_seek() || dur_ms <= 0 {
+            self.record_seek_error(request_id, "not_seekable");
+            return;
+        }
+        let cur_ms = self.audible_position_ms(Channel::Music).max(0);
+        let target_ms = match mode {
+            SeekMode::Absolute => {
+                if value_ms < 0 {
+                    self.record_seek_error(request_id, "out_of_range");
+                    return;
+                }
+                value_ms
+            }
+            SeekMode::Relative => cur_ms.saturating_add(value_ms).max(0),
+            SeekMode::Invalid => unreachable!(),
+        };
+        if target_ms >= dur_ms {
+            self.record_seek_error(request_id, "out_of_range");
+            return;
+        }
+
+        // Переоткрываем только конвейер Music (сохраняя play_id и не трогая Announce),
+        // чтобы в Feed/socket/ALSA не осталось старого буфера и не было ложного Idle.
+        self.cancel_retry(Channel::Music);
+        let uri = to_uri(&self.chans[i].urls[self.chans[i].index]).into_owned();
+        self.backend.set_state(Channel::Music, GstState::Null);
+        self.backend.out_flush(Channel::Music);
+        self.backend.set_uri(Channel::Music, &uri);
+        self.out_gen[i] += 1;
+        let out_item = self.out_gen[i];
+        let c = &mut self.chans[i];
+        c.out_gen = out_item;
+        c.seeking = true;
+        c.draining = false;
+        c.seek_prev_ms = cur_ms;
+        c.seek_req_id = request_id.clone();
+        c.seek_target_ns = target_ms.saturating_mul(1_000_000);
+        c.resume_ns = 0;
+        c.end_reason = EndReason::None;
+        c.buffering = false;
+        c.reached_playing = false;
+
+        if !self.backend.out_begin(Channel::Music, out_item, None, false) {
+            self.chans[i].seeking = false;
+            self.chans[i].seek_req_id.clear();
+            self.chans[i].seek_target_ns = 0;
+            self.cache_seek_result(request_id, false, "seek_failed", -1);
+            // Старый конвейер уже в NULL: завершаем канал чисто, не оставляя мёртвый active=true.
+            self.finish(Channel::Music, false);
+            return;
+        }
+        // Держим вывод PCM на паузе до завершения gst.seek на Paused, чтобы preroll с 0 не попал в ALSA.
+        self.backend.out_pause(Channel::Music);
+        if !self.backend.set_state(Channel::Music, GstState::Paused) {
+            self.chans[i].seeking = false;
+            self.chans[i].seek_req_id.clear();
+            self.chans[i].seek_target_ns = 0;
+            self.cache_seek_result(request_id, false, "seek_failed", -1);
+            self.finish(Channel::Music, false);
+            return;
+        }
+        self.emit_music_telemetry();
     }
 
     // Every (re)start passes through NULL: GstPipeline's auto-flush-bus (on by default) drops
     // all queued bus messages on READY -> NULL, so an EOS/ERROR still pending from the previous
     // uri cannot end this one.
-    fn start_current(&mut self, ch: Channel, assist_gain: Option<Arc<AtomicU32>>) {
+    fn start_current(
+        &mut self,
+        ch: Channel,
+        assist_gain: Option<Arc<AtomicU32>>,
+        bypass_floor: bool,
+    ) {
         let c = &self.chans[ch.index()];
         let uri = to_uri(&c.urls[c.index]).into_owned();
         info!(
@@ -536,19 +844,15 @@ impl Machine {
         );
         self.backend.set_state(ch, GstState::Null);
         // After NULL: the fdsink no longer writes the fd the output closes.
-        if ch == Channel::Announce {
-            self.backend.out_flush();
-        }
+        self.backend.out_flush(ch);
         self.backend.set_uri(ch, &uri);
-        if ch == Channel::Announce {
-            self.out_gen += 1;
-            let item = self.out_gen;
-            self.chans[ch.index()].out_gen = item;
-            if !self.backend.out_begin(item, assist_gain) {
-                error!("{}", messages::no_output(language(), ch.index(), &uri));
-                self.advance(ch, false);
-                return;
-            }
+        self.out_gen[ch.index()] += 1;
+        let item = self.out_gen[ch.index()];
+        self.chans[ch.index()].out_gen = item;
+        if !self.backend.out_begin(ch, item, assist_gain, bypass_floor) {
+            error!("{}", messages::no_output(language(), ch.index(), &uri));
+            self.advance(ch, false);
+            return;
         }
         let now = self.backend.now_ms();
         let c = &mut self.chans[ch.index()];
@@ -557,6 +861,9 @@ impl Machine {
         c.started_ms = now;
         let want = c.want_play;
         self.set_state(ch, self.loading_or_paused(ch));
+        if !want {
+            self.backend.out_pause(ch);
+        }
         let target = if want {
             GstState::Playing
         } else {
@@ -573,13 +880,25 @@ impl Machine {
 
     /// Current url finished (ok) or failed; go to the next or finish the list.
     fn advance(&mut self, ch: Channel, ok: bool) {
+        if ch == Channel::Music && self.chans[ch.index()].seeking {
+            let req_id = std::mem::take(&mut self.chans[ch.index()].seek_req_id);
+            self.chans[ch.index()].seeking = false;
+            self.chans[ch.index()].seek_target_ns = 0;
+            self.cache_seek_result(req_id, false, "seek_failed", -1);
+        }
         let c = &mut self.chans[ch.index()];
         c.all_ok = c.all_ok && ok;
         c.retries = 0;
         c.resume_ns = 0;
+        c.draining = false;
         if c.index + 1 < c.urls.len() {
             c.index += 1;
-            self.start_current(ch, None);
+            c.seek_base_ms = 0;
+            c.duration_ms = -1;
+            c.seeking = false;
+            c.seek_target_ns = 0;
+            c.seek_req_id.clear();
+            self.start_current(ch, None, false);
         } else {
             let all_ok = c.all_ok;
             self.finish(ch, all_ok);
@@ -599,15 +918,33 @@ impl Machine {
             "{}",
             messages::network_retry(language(), ch.index(), retries, MAX_RETRIES, delay)
         );
-        if let Some(pos) = self.backend.query_position(ch)
+        if ch == Channel::Music {
+            // При активном seek сохраняем пользовательскую цель seek_target_ns нетронутой.
+            if !self.chans[ch.index()].seeking {
+                let played_ms = self.backend.out_played_ms(Channel::Music);
+                if played_ms > 0 {
+                    let audible_ms = self.audible_position_ms(Channel::Music);
+                    if audible_ms > 0 {
+                        self.chans[ch.index()].resume_ns = audible_ms.saturating_mul(1_000_000);
+                    }
+                } else if let Some(pos) = self.backend.query_position(ch)
+                    && pos > 0
+                {
+                    self.chans[ch.index()].resume_ns = pos;
+                }
+            }
+        } else if let Some(pos) = self.backend.query_position(ch)
             && pos > 0
         {
             self.chans[ch.index()].resume_ns = pos;
         }
         self.backend.set_state(ch, GstState::Null);
+        self.backend.out_flush(ch);
         let c = &mut self.chans[ch.index()];
+        c.out_gen = 0;
         c.buffering = false;
         c.reached_playing = false;
+        c.draining = false;
         self.set_state(ch, self.loading_or_paused(ch));
         self.chans[ch.index()].retry_src = self.backend.timeout_add(delay, Timer::Retry(ch));
         true
@@ -617,7 +954,7 @@ impl Machine {
         let c = &mut self.chans[ch.index()];
         c.retry_src = 0;
         if c.active {
-            self.start_current(ch, None);
+            self.start_current(ch, None, false);
         }
     }
 
@@ -639,9 +976,15 @@ impl Machine {
         };
         self.backend.set_state(ch, st);
         if !want {
+            self.backend.out_pause(ch);
             self.set_state(ch, PlayState::Paused);
-        } else if buffering || !reached {
-            self.set_state(ch, PlayState::Loading);
+        } else {
+            self.backend.out_resume(ch);
+            if buffering || !reached {
+                self.set_state(ch, PlayState::Loading);
+            } else {
+                self.set_state(ch, PlayState::Playing);
+            }
         }
     }
 
@@ -653,13 +996,10 @@ impl Machine {
         match msg {
             Msg::Eos => {
                 info!("{}", messages::eos(language(), i));
-                if ch == Channel::Announce {
-                    // Done once the output has played the rest (OutEvent::PlayedOut).
-                    self.backend.set_state(ch, GstState::Null);
-                    self.backend.out_end();
-                } else {
-                    self.advance(ch, true);
-                }
+                self.chans[i].draining = true;
+                // Done once the output has played the rest (OutEvent::PlayedOut).
+                self.backend.set_state(ch, GstState::Null);
+                self.backend.out_end(ch);
             }
             Msg::Error(err) => {
                 error!(
@@ -681,25 +1021,72 @@ impl Machine {
                 }
             }
             Msg::Warning(message) => warn!("{}", messages::player_warning(language(), i, message)),
-            // ANNOUNCE's output primes itself: queue2 drains into playsink's queue, so after the
-            // start its level does not show what is left to play, and pausing would cost what
-            // the output holds.
-            Msg::Buffering(_) if ch == Channel::Announce => {}
-            Msg::Buffering(pct) => {
-                let buf = pct < 100;
-                if buf != self.chans[i].buffering {
-                    debug!("{}", messages::buffering(language(), i, pct));
-                    self.chans[i].buffering = buf;
-                    self.apply_target_state(ch);
-                }
-            }
+            // Both channels use pcm_out, which primes itself and feeds silence on network stalls:
+            // queue2 drains into playsink's queue, so pausing on Buffering would starve the output.
+            Msg::Buffering(_) => {}
             Msg::StateChanged { new } => {
-                if self.chans[i].resume_ns > 0
+                if ch == Channel::Music
+                    && new >= GstState::Paused as i32
+                    && self.chans[i].duration_ms <= 0
+                    && let Some(dur_ns) = self.backend.query_duration(ch)
+                {
+                    self.chans[i].duration_ms = dur_ns / 1_000_000;
+                }
+                if ch == Channel::Music && self.chans[i].seeking && new >= GstState::Paused as i32 {
+                    let target_ns = std::mem::take(&mut self.chans[i].seek_target_ns);
+                    let target_ms = target_ns / 1_000_000;
+                    let sought = target_ms == 0 || self.backend.seek(ch, target_ns);
+                    self.backend.out_discard_queued(ch);
+                    let req_id = std::mem::take(&mut self.chans[i].seek_req_id);
+                    // Применяем актуальный want_play (если пользователь нажал паузу во время seek).
+                    let want_play = self.chans[i].want_play;
+                    if sought {
+                        {
+                            let c = &mut self.chans[i];
+                            c.seek_base_ms = target_ms;
+                            c.seeking = false;
+                        }
+                        self.cache_seek_result(req_id, true, "", target_ms);
+                        if want_play {
+                            self.backend.out_resume(ch);
+                            self.backend.set_state(ch, GstState::Playing);
+                        } else {
+                            self.set_state(ch, PlayState::Paused);
+                        }
+                    } else {
+                        // Восстанавливаем воспроизведение после разрушения конвейера, чтобы не оставить тишину.
+                        let prev_ms = self.chans[i].seek_prev_ms;
+                        let recovered_ms = if prev_ms > 0
+                            && self.backend.seek(ch, prev_ms.saturating_mul(1_000_000))
+                        {
+                            prev_ms
+                        } else {
+                            0
+                        };
+                        self.backend.out_discard_queued(ch);
+                        {
+                            let c = &mut self.chans[i];
+                            c.seek_base_ms = recovered_ms;
+                            c.seeking = false;
+                        }
+                        self.cache_seek_result(req_id, false, "seek_failed", recovered_ms);
+                        if want_play {
+                            self.backend.out_resume(ch);
+                            self.backend.set_state(ch, GstState::Playing);
+                        } else {
+                            self.set_state(ch, PlayState::Paused);
+                        }
+                    }
+                    self.emit_music_telemetry();
+                } else if self.chans[i].resume_ns > 0
                     && new >= GstState::Paused as i32
                     && self.backend.can_seek()
                 {
                     let pos = std::mem::take(&mut self.chans[i].resume_ns);
                     let sought = self.backend.seek(ch, pos);
+                    if ch == Channel::Music {
+                        self.chans[i].seek_base_ms = if sought { pos / 1_000_000 } else { 0 };
+                    }
                     let lang = language();
                     info!(
                         "{}",
@@ -715,27 +1102,28 @@ impl Machine {
                         )
                     );
                 }
-                // ANNOUNCE is PLAYING once its output started (OutEvent::Started).
-                if new == GstState::Playing as i32 && ch == Channel::Music {
-                    self.backend.music_playing();
-                    let c = &mut self.chans[i];
-                    c.reached_playing = true;
-                    if c.want_play && !c.buffering {
-                        self.set_state(ch, PlayState::Playing);
-                    }
-                }
             }
             Msg::ClockLost => {
                 self.backend.set_state(ch, GstState::Paused);
                 self.apply_target_state(ch);
             }
+            Msg::DurationChanged => {
+                if ch == Channel::Music
+                    && let Some(dur_ns) = self.backend.query_duration(ch)
+                {
+                    let dur_ms = dur_ns / 1_000_000;
+                    if dur_ms > 0 && dur_ms != self.chans[i].duration_ms {
+                        self.chans[i].duration_ms = dur_ms;
+                        self.emit_music_telemetry();
+                    }
+                }
+            }
             Msg::Other => {}
         }
     }
 
-    /// Progress of the ANNOUNCE output; events of an item no longer current are dropped.
-    fn on_out(&mut self, ev: OutEvent) {
-        let ch = Channel::Announce;
+    /// Progress of a channel's PCM output; events of an item no longer current are dropped.
+    fn on_out(&mut self, ch: Channel, ev: OutEvent) {
         let (OutEvent::Started(item) | OutEvent::PlayedOut(item) | OutEvent::Failed(item)) = ev;
         let c = &mut self.chans[ch.index()];
         if !c.active || item != c.out_gen {
@@ -747,10 +1135,21 @@ impl Machine {
                     return;
                 }
                 c.reached_playing = true;
-                if c.want_play {
-                    let id = c.item;
+                let want = c.want_play;
+                let id = c.item;
+                if want {
                     self.set_state(ch, PlayState::Playing);
-                    self.shared.send(PlayerEvent::Started { id });
+                    if ch == Channel::Announce {
+                        self.shared.send(PlayerEvent::Started { id });
+                    }
+                }
+                if ch == Channel::Music {
+                    if self.chans[ch.index()].duration_ms <= 0
+                        && let Some(dur_ns) = self.backend.query_duration(ch)
+                    {
+                        self.chans[ch.index()].duration_ms = dur_ns / 1_000_000;
+                    }
+                    self.emit_music_telemetry();
                 }
             }
             OutEvent::PlayedOut(_) => {
@@ -799,6 +1198,7 @@ impl Machine {
         id: PlayId,
         urls: Vec<String>,
         assist_gain: Option<Arc<AtomicU32>>,
+        bypass_floor: bool,
     ) {
         if urls.is_empty() {
             self.halt(ch, true);
@@ -806,6 +1206,11 @@ impl Machine {
             return;
         }
         self.cancel_retry(ch);
+        let was_active = self.chans[ch.index()].active;
+        if ch == Channel::Music && was_active {
+            self.chans[ch.index()].end_reason = EndReason::Replaced;
+            self.emit_music_telemetry();
+        }
         let c = &mut self.chans[ch.index()];
         c.urls = urls;
         c.index = 0;
@@ -816,7 +1221,23 @@ impl Machine {
         c.all_ok = true;
         c.retries = 0;
         c.resume_ns = 0;
-        self.start_current(ch, assist_gain);
+        c.seek_target_ns = 0;
+        c.seek_base_ms = 0;
+        c.duration_ms = -1;
+        c.seeking = false;
+        c.draining = false;
+        c.seek_prev_ms = 0;
+        c.seek_req_id.clear();
+        c.seek_cache.clear();
+        c.last_seek_req.clear();
+        c.last_seek_ok = false;
+        c.last_seek_err = "";
+        c.last_seek_pos_ms = -1;
+        c.end_reason = EndReason::None;
+        self.start_current(ch, assist_gain, bypass_floor);
+        if ch == Channel::Music {
+            self.emit_music_telemetry();
+        }
     }
 
     fn pause(&mut self, ch: Channel) {
@@ -826,7 +1247,19 @@ impl Machine {
             return;
         }
         c.want_play = false;
-        self.apply_target_state(ch);
+        if c.seeking {
+            // Пока идёт переоткрытие seek, не трогаем пайплайн: want_play применится по завершении.
+            self.set_state(ch, PlayState::Paused);
+        } else if c.draining {
+            // После EOS пайплайн уже в NULL: ставим на паузу только PCM-выход.
+            self.backend.out_pause(ch);
+            self.set_state(ch, PlayState::Paused);
+        } else {
+            self.apply_target_state(ch);
+        }
+        if ch == Channel::Music {
+            self.emit_music_telemetry();
+        }
     }
 
     fn resume(&mut self, ch: Channel) {
@@ -836,7 +1269,17 @@ impl Machine {
         }
         c.want_play = true;
         c.music_start_reported = false;
-        self.apply_target_state(ch);
+        if c.seeking {
+            // Актуальный want_play применится по завершении seek.
+        } else if c.draining {
+            self.backend.out_resume(ch);
+            self.set_state(ch, PlayState::Playing);
+        } else {
+            self.apply_target_state(ch);
+        }
+        if ch == Channel::Music {
+            self.emit_music_telemetry();
+        }
     }
 
     fn stop(&mut self, ch: Channel) {
@@ -844,7 +1287,17 @@ impl Machine {
             return;
         }
         info!("{}", messages::stop(language(), ch.index()));
+        if ch == Channel::Music {
+            self.chans[ch.index()].end_reason = EndReason::Stopped;
+        }
         self.halt(ch, false);
+        if ch == Channel::Music {
+            self.emit_music_telemetry();
+        }
+    }
+
+    fn set_earcon_gain(&mut self, gain: f32) {
+        self.backend.set_earcon_gain(gain);
     }
 
     fn set_gain(&mut self, ch: Channel, gain: f64) {
@@ -903,9 +1356,9 @@ pub(crate) fn on_bus(tag: usize, msg: &gst::Message) {
     });
 }
 
-/// ANNOUNCE output event, delivered on the GLib thread.
-fn on_out(ev: OutEvent) {
-    with_machine(|m| m.on_out(ev));
+/// PCM output event, delivered on the GLib thread.
+fn on_out(ch: Channel, ev: OutEvent) {
+    with_machine(|m| m.on_out(ch, ev));
 }
 
 /// GLib timeout `tag`; true keeps it.
@@ -918,25 +1371,14 @@ pub(crate) fn on_timer(tag: usize) -> bool {
 /// The firmware's GStreamer: one playbin per channel.
 struct GstBackend {
     api: &'static Api,
-    model: &'static Model,
-    // Dropped before `out`: the pipelines are in NULL when the output closes the fdsink's fd.
+    // Dropped before `outs`: the pipelines are in NULL when the outputs close the fdsinks' fds.
     pipes: [Pipeline; 2],
-    out: Output,
+    outs: [Output; 2],
 }
 
 impl Backend for GstBackend {
     fn set_state(&mut self, ch: Channel, s: GstState) -> bool {
-        // MUSIC's alsasink opens the device asynchronously after this call, and dmix may switch
-        // the amplifier off when another client closes meanwhile: the gates go on here and again
-        // in `music_playing`. ANNOUNCE is not played by GStreamer (pcm_out opens the PCM itself).
-        if s == GstState::Playing && ch == Channel::Music {
-            pulsar_alsa::enable_output(self.model);
-        }
         self.pipes[ch.index()].set_state(s as i32)
-    }
-
-    fn music_playing(&mut self) {
-        pulsar_alsa::enable_output(self.model);
     }
 
     fn set_uri(&mut self, ch: Channel, uri: &str) {
@@ -947,15 +1389,20 @@ impl Backend for GstBackend {
     }
 
     fn set_volume(&mut self, ch: Channel, v: f64) {
-        match ch {
-            Channel::Music => self.pipes[ch.index()].set_volume(v),
-            // ANNOUNCE's playbin stays at 1.0: its output applies the gain.
-            Channel::Announce => self.out.set_gain(v),
-        }
+        // Both playbins stay at 1.0: their pcm_out writers apply gain immediately.
+        self.outs[ch.index()].set_gain(v);
+    }
+
+    fn set_earcon_gain(&mut self, v: f32) {
+        self.outs[Channel::Announce.index()].set_earcon_gain(v);
     }
 
     fn query_position(&mut self, ch: Channel) -> Option<i64> {
         self.pipes[ch.index()].query_position()
+    }
+
+    fn query_duration(&mut self, ch: Channel) -> Option<i64> {
+        self.pipes[ch.index()].query_duration()
     }
 
     fn can_seek(&self) -> bool {
@@ -986,20 +1433,42 @@ impl Backend for GstBackend {
         self.pipes[ch.index()].addr()
     }
 
-    fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
-        let Some(fd) = self.out.begin(item, assist_gain) else {
+    fn out_begin(
+        &mut self,
+        ch: Channel,
+        item: u64,
+        assist_gain: Option<Arc<AtomicU32>>,
+        bypass_floor: bool,
+    ) -> bool {
+        let Some(fd) = self.outs[ch.index()].begin(item, assist_gain, bypass_floor) else {
             return false;
         };
-        self.pipes[Channel::Announce.index()].set_out_fd(fd);
+        self.pipes[ch.index()].set_out_fd(fd);
         true
     }
 
-    fn out_end(&mut self) {
-        self.out.end();
+    fn out_end(&mut self, ch: Channel) {
+        self.outs[ch.index()].end();
     }
 
-    fn out_flush(&mut self) {
-        self.out.flush();
+    fn out_flush(&mut self, ch: Channel) {
+        self.outs[ch.index()].flush();
+    }
+
+    fn out_pause(&mut self, ch: Channel) {
+        self.outs[ch.index()].pause();
+    }
+
+    fn out_resume(&mut self, ch: Channel) {
+        self.outs[ch.index()].resume();
+    }
+
+    fn out_played_ms(&self, ch: Channel) -> i64 {
+        self.outs[ch.index()].played_media_ms()
+    }
+
+    fn out_discard_queued(&self, ch: Channel) {
+        self.outs[ch.index()].discard_queued();
     }
 }
 
@@ -1036,18 +1505,15 @@ impl Drop for GlibThread {
 // The fdsink of ANNOUNCE's output (pcm_out); playsink converts to its caps.
 const OUT_SINK: &CStr = c"pcmout";
 
-fn new_pipeline(api: &'static Api, ch: Channel, model: &'static Model) -> Option<Pipeline> {
-    let sink = match ch {
-        Channel::Music => format!("alsasink device={}", model.playback_pcm),
-        Channel::Announce => format!(
-            "capsfilter caps=\\\"{}\\\" ! fdsink name={} sync=false",
-            pcm_out::CAPS,
-            OUT_SINK.to_string_lossy()
-        ),
-    };
+fn new_pipeline(api: &'static Api, ch: Channel) -> Option<Pipeline> {
+    let sink = format!(
+        "capsfilter caps=\\\"{}\\\" ! fdsink name={} sync=false",
+        pcm_out::CAPS,
+        OUT_SINK.to_string_lossy()
+    );
     let desc = format!("playbin name=ch{} audio-sink=\"{sink}\"", ch.index());
     let mut p = Pipeline::launch(api, &CString::new(desc).ok()?)?;
-    if ch == Channel::Announce && !p.find_out_sink(OUT_SINK) {
+    if !p.find_out_sink(OUT_SINK) {
         error!("{}", messages::no_sink(language(), ch.index()));
         return None;
     }
@@ -1072,21 +1538,24 @@ fn start(shared: &Arc<Shared>, model: &'static Model) -> Option<GlibThread> {
         return None;
     }
     let pipes = [
-        new_pipeline(api, Channel::Music, model)?,
-        new_pipeline(api, Channel::Announce, model)?,
+        new_pipeline(api, Channel::Music)?,
+        new_pipeline(api, Channel::Announce)?,
     ];
-    let out = Output::spawn(
-        model,
-        Box::new(move |ev| gst::idle_add(api, Box::new(move || on_out(ev)))),
-    )?;
+    let outs = [
+        Output::spawn(
+            model,
+            "music",
+            Box::new(move |ev| gst::idle_add(api, Box::new(move || on_out(Channel::Music, ev)))),
+        )?,
+        Output::spawn(
+            model,
+            "announce",
+            Box::new(move |ev| gst::idle_add(api, Box::new(move || on_out(Channel::Announce, ev)))),
+        )?,
+    ];
     let main_loop = Arc::new(MainLoop::new(api)?);
     let machine = Machine::new(
-        Box::new(GstBackend {
-            api,
-            model,
-            pipes,
-            out,
-        }),
+        Box::new(GstBackend { api, pipes, outs }),
         Arc::clone(shared),
     );
     let ml = Arc::clone(&main_loop);
@@ -1169,7 +1638,13 @@ impl PlayerHandle {
     /// (3 times, 1/2/4 s apart, resuming at the position reached) before moving on; local files
     /// and ANNOUNCE fail at once.
     pub fn play(&self, ch: Channel, urls: Vec<String>) -> PlayId {
-        self.play_with_gain(ch, urls, None)
+        self.play_with_gain(ch, urls, None, false)
+    }
+
+    /// Короткий сигнал подтверждения/ошибки на Announce: играет поверх программного
+    /// ослабления ниже порога громкости (`bypass_floor = true`), но молчит при mute / 0%.
+    pub fn play_earcon(&self, url: String) -> PlayId {
+        self.play_with_gain(Channel::Announce, vec![url], None, true)
     }
 
     /// Поправка в дБ действует и на уже звучащий ответ.
@@ -1185,6 +1660,7 @@ impl PlayerHandle {
             Channel::Announce,
             vec![url],
             Some(Arc::clone(&self.inner.assist_gain)),
+            true,
         )
     }
 
@@ -1193,13 +1669,14 @@ impl PlayerHandle {
         ch: Channel,
         urls: Vec<String>,
         assist_gain: Option<Arc<AtomicU32>>,
+        bypass_floor: bool,
     ) -> PlayId {
         let id = self.next_play_id();
         self.inner.shared.supersede(ch, Some(id));
         if self.inner.exec.is_none() {
             self.inner.shared.complete(ch, id, PlayOutcome::Failed);
         }
-        self.invoke(move |m| m.play(ch, id, urls, assist_gain));
+        self.invoke(move |m| m.play(ch, id, urls, assist_gain, bypass_floor));
         id
     }
 
@@ -1232,7 +1709,7 @@ impl PlayerHandle {
             .as_ref()
             .is_some_and(|play| play.id == id);
             if still_pending {
-                m.play(ch, id, vec![url], None);
+                m.play(ch, id, vec![url], None, false);
             }
         });
         Some(id)
@@ -1267,6 +1744,32 @@ impl PlayerHandle {
         self.invoke(move |m| m.stop(ch));
     }
 
+    /// Перемотка канала Music (абсолютная или относительная) с дедупликацией по `request_id`.
+    pub fn seek_music(
+        &self,
+        mode: SeekMode,
+        value_ms: i64,
+        request_id: String,
+        playback_id: String,
+    ) {
+        self.invoke(move |m| m.seek_music(mode, value_ms, request_id, playback_id));
+    }
+
+    /// Периодический запрос свежего снимка телеметрии Music для HA.
+    pub fn poll_music_telemetry(&self) {
+        self.invoke(|m| {
+            let i = Channel::Music.index();
+            if m.chans[i].active {
+                if m.chans[i].duration_ms <= 0
+                    && let Some(dur_ns) = m.backend.query_duration(Channel::Music)
+                {
+                    m.chans[i].duration_ms = dur_ns / 1_000_000;
+                }
+                m.emit_music_telemetry();
+            }
+        });
+    }
+
     /// Синхронно отменяет запрос Music, только если его фронт старше `order`.
     /// До первого Playing учитывает порядок запроса. Выход останавливается асинхронно в GLib.
     pub fn stop_music_before(&self, order: u64) -> Option<PlayId> {
@@ -1286,6 +1789,13 @@ impl PlayerHandle {
     pub fn set_channel_gain(&self, ch: Channel, gain: f32) {
         let gain = clamp_gain(gain);
         self.invoke(move |m| m.set_gain(ch, gain));
+    }
+
+    /// Earcon gain 0..1 on Announce (used by `play_earcon` to stay audible at low volume
+    /// while respecting mute and 0% volume).
+    pub fn set_earcon_gain(&self, gain: f32) {
+        let gain = clamp_gain(gain) as f32;
+        self.invoke(move |m| m.set_earcon_gain(gain));
     }
 }
 
@@ -1444,12 +1954,16 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         assist_gain: Option<Arc<AtomicU32>>,
+        last_bypass_floor: Option<bool>,
+        earcon_gain: f32,
         calls: Vec<String>,
         timers: Vec<(u32, u32, Timer)>,
         next_src: u32,
         now: i64,
         fail_next_start: bool,
         position: Option<i64>,
+        duration: Option<i64>,
+        played_ms: i64,
         seek_ok: bool,
     }
 
@@ -1467,7 +1981,6 @@ mod tests {
             let mut f = self.0.lock().unwrap();
             !(s != GstState::Null && std::mem::take(&mut f.fail_next_start))
         }
-        fn music_playing(&mut self) {}
         fn set_uri(&mut self, ch: Channel, uri: &str) {
             self.log(format!("ch{} uri {uri}", ch.index()));
         }
@@ -1477,6 +1990,9 @@ mod tests {
         fn query_position(&mut self, ch: Channel) -> Option<i64> {
             self.log(format!("ch{} position", ch.index()));
             self.0.lock().unwrap().position
+        }
+        fn query_duration(&mut self, _ch: Channel) -> Option<i64> {
+            self.0.lock().unwrap().duration
         }
         fn can_seek(&self) -> bool {
             true
@@ -1507,16 +2023,41 @@ mod tests {
         fn element(&self, _: Channel) -> *const c_void {
             std::ptr::null()
         }
-        fn out_begin(&mut self, item: u64, assist_gain: Option<Arc<AtomicU32>>) -> bool {
-            self.0.lock().unwrap().assist_gain = assist_gain;
-            self.log(format!("out begin {item}"));
+        fn set_earcon_gain(&mut self, v: f32) {
+            self.0.lock().unwrap().earcon_gain = v;
+        }
+        fn out_begin(
+            &mut self,
+            ch: Channel,
+            item: u64,
+            assist_gain: Option<Arc<AtomicU32>>,
+            bypass_floor: bool,
+        ) -> bool {
+            let mut f = self.0.lock().unwrap();
+            f.assist_gain = assist_gain;
+            f.last_bypass_floor = Some(bypass_floor);
+            drop(f);
+            self.log(format!("ch{} out begin {item}", ch.index()));
             true
         }
-        fn out_end(&mut self) {
-            self.log("out end".into());
+        fn out_end(&mut self, ch: Channel) {
+            self.log(format!("ch{} out end", ch.index()));
         }
-        fn out_flush(&mut self) {
-            self.log("out flush".into());
+        fn out_flush(&mut self, ch: Channel) {
+            self.log(format!("ch{} out flush", ch.index()));
+        }
+        fn out_pause(&mut self, ch: Channel) {
+            self.log(format!("ch{} out pause", ch.index()));
+        }
+        fn out_resume(&mut self, ch: Channel) {
+            self.log(format!("ch{} out resume", ch.index()));
+        }
+        fn out_played_ms(&self, _ch: Channel) -> i64 {
+            self.0.lock().unwrap().played_ms
+        }
+        fn out_discard_queued(&self, ch: Channel) {
+            self.0.lock().unwrap().played_ms = 0;
+            self.log(format!("ch{} out discard", ch.index()));
         }
     }
 
@@ -1570,13 +2111,29 @@ mod tests {
         }
 
         fn out(&self, ev: OutEvent) {
-            with_machine(|m| m.on_out(ev));
+            with_machine(|m| m.on_out(Channel::Announce, ev));
+        }
+
+        fn out_ch(&self, ch: Channel, ev: OutEvent) {
+            with_machine(|m| m.on_out(ch, ev));
         }
 
         fn events(&mut self) -> Vec<PlayerEvent> {
             let mut v = Vec::new();
             while let Ok(e) = self.rx.try_recv() {
-                v.push(e);
+                if !matches!(e, PlayerEvent::MusicTelemetry(_)) {
+                    v.push(e);
+                }
+            }
+            v
+        }
+
+        fn telemetry(&mut self) -> Vec<MusicTelemetry> {
+            let mut v = Vec::new();
+            while let Ok(e) = self.rx.try_recv() {
+                if let PlayerEvent::MusicTelemetry(t) = e {
+                    v.push(t);
+                }
             }
             v
         }
@@ -1638,7 +2195,9 @@ mod tests {
             [
                 "ch0 volume 0.30000001192092896",
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///a.mp3",
+                "ch0 out begin 1",
                 "ch0 Playing"
             ]
         );
@@ -1647,14 +2206,16 @@ mod tests {
         r.state_changed(Music, GstState::Paused);
         assert!(r.events().is_empty());
         let other_audio = pulsar_core::audio_start_order();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         assert!(matches!(
             r.events().as_slice(),
             [MusicStarted { id: started, order }] if *started == id && *order > other_audio
         ));
         assert_eq!(r.h.state(Music), Playing);
         r.msg(Music, Msg::Eos);
-        assert_eq!(r.calls(), ["ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 Null", "ch0 out end"]);
+        assert!(r.events().is_empty());
+        r.out_ch(Music, OutEvent::PlayedOut(1));
         assert_eq!(
             r.events(),
             [
@@ -1678,7 +2239,7 @@ mod tests {
         r.events();
         r.calls();
         let other = pulsar_core::audio_start_order();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
 
         // Фронт другого источника доставлен раньше MusicStarted, но произошёл раньше.
         assert_eq!(r.h.stop_music_before(other), None);
@@ -1711,7 +2272,7 @@ mod tests {
         let mut r = Rig::new();
         let old = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.events();
         let other = pulsar_core::audio_start_order();
         let new = r.h.play(Music, urls(&["/b.mp3"]));
@@ -1730,7 +2291,7 @@ mod tests {
 
         let newer = pulsar_core::audio_start_order();
         assert_eq!(r.h.stop_music_before(newer), Some(new));
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(2));
         r.pump();
         assert_eq!(
             r.events(),
@@ -1776,16 +2337,16 @@ mod tests {
             r.calls(),
             [
                 "ch1 Null",
-                "out flush",
+                "ch1 out flush",
                 "ch1 uri file:///a.wav",
-                "out begin 1",
+                "ch1 out begin 1",
                 "ch1 Playing"
             ]
         );
         r.state_changed(Announce, GstState::Playing);
         r.out(OutEvent::Started(1));
         r.msg(Announce, Msg::Eos);
-        assert_eq!(r.calls(), ["ch1 Null", "out end"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out end"]);
         // The next url starts once the output has played this one out.
         assert_eq!(
             r.events(),
@@ -1800,9 +2361,9 @@ mod tests {
             r.calls(),
             [
                 "ch1 Null",
-                "out flush",
+                "ch1 out flush",
                 "ch1 uri http://192.168.1.50/b.flac",
-                "out begin 2",
+                "ch1 out begin 2",
                 "ch1 Playing"
             ]
         );
@@ -1815,7 +2376,7 @@ mod tests {
                 Some((7, 5)),
             )),
         );
-        assert_eq!(r.calls(), ["ch1 Null", "out flush"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out flush"]);
         assert!(r.timers().is_empty());
         assert_eq!(
             r.events(),
@@ -1858,9 +2419,9 @@ mod tests {
             r.calls(),
             [
                 "ch1 Null",
-                "out flush",
+                "ch1 out flush",
                 "ch1 uri file:///answer.wav",
-                "out begin 1",
+                "ch1 out begin 1",
                 "ch1 Playing",
             ]
         );
@@ -1907,7 +2468,7 @@ mod tests {
 
         r.h.stop_announce(cue);
         r.pump();
-        assert_eq!(r.calls(), ["ch1 Null", "out flush"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out flush"]);
         r.out(OutEvent::Failed(1));
         assert_eq!(
             r.events(),
@@ -1981,7 +2542,7 @@ mod tests {
         assert!((current() - 1.995262).abs() < 0.00001);
         assert!(r.calls().is_empty());
         r.msg(Announce, Msg::Eos);
-        assert_eq!(r.calls(), ["ch1 Null", "out end"]);
+        assert_eq!(r.calls(), ["ch1 Null", "ch1 out end"]);
         r.h.set_assist_gain_db(-6);
         r.pump();
         assert!((current() - 0.501187).abs() < 0.00001);
@@ -2005,7 +2566,7 @@ mod tests {
         assert!(r.fake.lock().unwrap().assist_gain.is_none());
         r.msg(Announce, Msg::Eos);
         r.out(OutEvent::PlayedOut(4));
-        assert!(r.calls().iter().any(|c| c == "out begin 5"));
+        assert!(r.calls().iter().any(|c| c == "ch1 out begin 5"));
         assert!(r.fake.lock().unwrap().assist_gain.is_none());
         r.h.play_speech("/again.wav".into());
         r.pump();
@@ -2035,7 +2596,7 @@ mod tests {
         let mut r = Rig::new();
         let a = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.events();
         let b = r.h.play(Music, urls(&["/b.mp3"]));
         assert_eq!(b, PlayId(2));
@@ -2050,8 +2611,9 @@ mod tests {
         assert_eq!(r.h.state(Music), Playing);
         r.pump();
         assert_eq!(r.events(), [State(Music, Loading)]);
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(2));
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(2));
         assert!(matches!(
             r.events().as_slice(),
             [
@@ -2070,6 +2632,7 @@ mod tests {
         let b = r.h.play(Music, urls(&["/b.mp3"]));
         // The GLib thread ends `a` before it runs the second play().
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(1));
         r.pump();
         assert_eq!(
             r.events(),
@@ -2084,6 +2647,7 @@ mod tests {
             ]
         );
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(2));
         assert_eq!(
             r.events(),
             [
@@ -2105,7 +2669,7 @@ mod tests {
         assert!(r.events().is_empty());
         let a = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.events();
         r.calls();
         r.h.stop(Music);
@@ -2118,7 +2682,7 @@ mod tests {
         );
         assert_eq!(r.h.state(Music), Playing);
         r.pump();
-        assert_eq!(r.calls(), ["ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 Null", "ch0 out flush"]);
         assert_eq!(r.events(), [State(Music, Idle)]);
         r.h.stop(Music);
         r.pump();
@@ -2155,12 +2719,12 @@ mod tests {
         assert!(r.calls().is_empty());
         let id = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.events();
         r.calls();
         r.h.pause(Music);
         r.pump();
-        assert_eq!(r.calls(), ["ch0 Paused"]);
+        assert_eq!(r.calls(), ["ch0 Paused", "ch0 out pause"]);
         assert_eq!(r.events(), [State(Music, Paused)]);
         r.h.pause(Music);
         r.pump();
@@ -2168,15 +2732,13 @@ mod tests {
         let other = pulsar_core::audio_start_order();
         r.h.resume(Music);
         r.pump();
-        assert_eq!(r.calls(), ["ch0 Playing"]);
-        assert!(r.events().is_empty());
-        assert_eq!(r.h.state(Music), Paused);
-        r.state_changed(Music, GstState::Playing);
+        assert_eq!(r.calls(), ["ch0 Playing", "ch0 out resume"]);
         assert_eq!(r.h.stop_music_before(other), None);
         assert!(matches!(
             r.events().as_slice(),
             [MusicStarted { id: resumed, order }] if *resumed == id && *order > other
         ));
+        assert_eq!(r.h.state(Music), Playing);
     }
 
     #[test]
@@ -2184,7 +2746,7 @@ mod tests {
         let mut r = Rig::new();
         let id = r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.h.pause(Music);
         r.pump();
         r.events();
@@ -2195,7 +2757,7 @@ mod tests {
         r.h.resume(Music);
         r.pump();
         r.state_changed(Music, GstState::Playing);
-        assert_eq!(r.calls(), ["ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 Null", "ch0 out flush"]);
         assert_eq!(
             r.events(),
             [
@@ -2216,16 +2778,25 @@ mod tests {
         r.h.pause(Music);
         r.pump();
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(1));
         assert_eq!(r.events(), [State(Music, Loading), State(Music, Paused)]);
         assert_eq!(
             r.calls(),
             [
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///a.mp3",
+                "ch0 out begin 1",
                 "ch0 Playing",
                 "ch0 Paused",
+                "ch0 out pause",
                 "ch0 Null",
+                "ch0 out end",
+                "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///b.mp3",
+                "ch0 out begin 2",
+                "ch0 out pause",
                 "ch0 Paused"
             ]
         );
@@ -2237,26 +2808,20 @@ mod tests {
         let id = r.h.play(Music, urls(&["http://192.168.1.50/a.mp3"]));
         r.pump();
         r.calls();
+        // With pcm_out, Music ignores GStreamer queue2 buffering messages so the PCM output
+        // keeps priming/feeding without spurious 1.8s stalls.
         r.msg(Music, Msg::Buffering(10));
-        assert_eq!(r.calls(), ["ch0 Paused"]);
         r.msg(Music, Msg::Buffering(50));
-        assert!(r.calls().is_empty());
         r.msg(Music, Msg::Buffering(100));
-        assert_eq!(r.calls(), ["ch0 Playing"]);
-        r.state_changed(Music, GstState::Playing);
+        assert!(r.calls().is_empty());
+        r.out_ch(Music, OutEvent::Started(1));
         assert!(matches!(
             r.events().as_slice(),
             [State(Music, Loading), MusicStarted { id: started, .. }] if *started == id
         ));
         r.msg(Music, Msg::Buffering(20));
-        assert_eq!(r.calls(), ["ch0 Paused"]);
-        assert_eq!(r.events(), [State(Music, Loading)]);
-        r.msg(Music, Msg::Buffering(100));
-        assert_eq!(r.calls(), ["ch0 Playing"]);
-        // PLAYING again only once the pipeline says so.
+        assert!(r.calls().is_empty());
         assert!(r.events().is_empty());
-        r.state_changed(Music, GstState::Playing);
-        assert_eq!(r.events(), [State(Music, Playing)]);
     }
 
     #[test]
@@ -2271,24 +2836,30 @@ mod tests {
         };
         let id = r.h.play(Music, urls(&[url]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.events();
         r.calls();
         r.fake.lock().unwrap().position = Some(5_000_000_000);
         r.fake.lock().unwrap().seek_ok = true;
         r.now(10_000);
         r.msg(Music, e500());
-        assert_eq!(r.calls(), ["ch0 position", "ch0 Null"]);
+        assert_eq!(r.calls(), ["ch0 position", "ch0 Null", "ch0 out flush"]);
         assert_eq!(r.events(), [State(Music, Loading)]);
         assert_eq!(r.timers(), [(1000, Timer::Retry(Music))]);
         assert!(!r.fire(Timer::Retry(Music)));
         assert_eq!(
             r.calls(),
-            ["ch0 Null", format!("ch0 uri {url}").as_str(), "ch0 Playing"]
+            [
+                "ch0 Null",
+                "ch0 out flush",
+                format!("ch0 uri {url}").as_str(),
+                "ch0 out begin 2",
+                "ch0 Playing"
+            ]
         );
         r.state_changed(Music, GstState::Paused);
         assert_eq!(r.calls(), ["ch0 seek 5000000000"]);
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(2));
         assert_eq!(r.events(), [State(Music, Playing)]);
         // Further failures of the same outage: 2 s, 4 s, then the url fails.
         r.fake.lock().unwrap().position = None;
@@ -2412,14 +2983,19 @@ mod tests {
             r.calls(),
             [
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///a.mp3",
+                "ch0 out begin 1",
                 "ch0 Playing",
                 "ch0 Null",
+                "ch0 out flush",
                 "ch0 uri file:///b.mp3",
+                "ch0 out begin 2",
                 "ch0 Playing"
             ]
         );
         r.msg(Music, Msg::Eos);
+        r.out_ch(Music, OutEvent::PlayedOut(2));
         assert_eq!(
             r.events(),
             [
@@ -2439,11 +3015,11 @@ mod tests {
         let mut r = Rig::new();
         r.h.play(Music, urls(&["/a.mp3"]));
         r.pump();
-        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
         r.events();
         r.calls();
         r.msg(Music, Msg::ClockLost);
-        assert_eq!(r.calls(), ["ch0 Paused", "ch0 Playing"]);
+        assert_eq!(r.calls(), ["ch0 Paused", "ch0 Playing", "ch0 out resume"]);
         assert!(r.events().is_empty());
         r.msg(Music, Msg::Warning("w".into()));
         r.msg(Music, Msg::Other);
@@ -2513,5 +3089,330 @@ mod tests {
         assert!(rx.try_recv().is_err());
         assert_eq!(h.state(Music), Idle);
         assert_eq!(h.state(Announce), Idle);
+    }
+
+    #[test]
+    fn seek_absolute_relative_clamp_and_dedup() {
+        let mut r = Rig::new();
+        r.fake.lock().unwrap().duration = Some(200_000_000_000);
+        r.fake.lock().unwrap().seek_ok = true;
+        let id = r.h.play(Music, urls(&["http://192.168.1.50/a.flac"]));
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(1));
+        r.telemetry();
+        r.calls();
+
+        // Сыграно 40 с: относительная перемотка на +30 с -> 70 с, play_id сохраняется, out_gen растёт.
+        r.fake.lock().unwrap().played_ms = 40_000;
+        r.h.seek_music(SeekMode::Relative, 30_000, "req-1".into(), id.0.to_string());
+        r.pump();
+        assert_eq!(
+            r.calls(),
+            [
+                "ch0 Null",
+                "ch0 out flush",
+                "ch0 uri http://192.168.1.50/a.flac",
+                "ch0 out begin 2",
+                "ch0 out pause",
+                "ch0 Paused",
+            ]
+        );
+        // Перемотка НЕ переводит Music в Idle.
+        assert!(r.events().is_empty());
+        r.state_changed(Music, GstState::Paused);
+        assert_eq!(
+            r.calls(),
+            [
+                "ch0 seek 70000000000",
+                "ch0 out discard",
+                "ch0 out resume",
+                "ch0 Playing",
+            ]
+        );
+        let t = r.telemetry().pop().expect("telemetry after seek");
+        assert_eq!(t.play_id, id.0);
+        assert!(t.last_seek_ok);
+        assert_eq!(t.last_seek_req, "req-1");
+        assert_eq!(t.last_seek_pos_ms, 70_000);
+        assert_eq!(t.position_ms, 70_000);
+
+        // Повторный request_id="req-1" НЕ применяет +30 с второй раз (дедупликация A0).
+        r.calls();
+        r.h.seek_music(SeekMode::Relative, 30_000, "req-1".into(), id.0.to_string());
+        r.pump();
+        assert!(r.calls().is_empty());
+        let dup = r.telemetry().pop().expect("cached telemetry");
+        assert_eq!(dup.last_seek_pos_ms, 70_000);
+
+        // Перемотка назад за 0 -> clamp к 0 (без вызова gst.seek).
+        r.h.seek_music(
+            SeekMode::Relative,
+            -90_000,
+            "req-2".into(),
+            id.0.to_string(),
+        );
+        r.pump();
+        r.calls();
+        r.state_changed(Music, GstState::Paused);
+        assert_eq!(
+            r.calls(),
+            ["ch0 out discard", "ch0 out resume", "ch0 Playing"]
+        );
+        let t2 = r.telemetry().pop().expect("telemetry clamp 0");
+        assert!(t2.last_seek_ok);
+        assert_eq!(t2.last_seek_pos_ms, 0);
+    }
+
+    #[test]
+    fn seek_not_seekable_out_of_range_stale_and_busy_do_not_interrupt() {
+        let mut r = Rig::new();
+        let id = r.h.play(Music, urls(&["http://192.168.1.50/live.aacp"]));
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(1));
+        r.telemetry();
+        r.calls();
+
+        // Live-радио (duration=None) -> not_seekable, конвейер не трогаем.
+        r.h.seek_music(
+            SeekMode::Relative,
+            15_000,
+            "r-live".into(),
+            id.0.to_string(),
+        );
+        r.pump();
+        assert!(r.calls().is_empty());
+        let t = r.telemetry().pop().unwrap();
+        assert!(!t.last_seek_ok);
+        assert_eq!(t.last_seek_err, "not_seekable");
+
+        // С длительностью 100 с: seek >= 100 с -> out_of_range, конвейер не трогаем.
+        r.fake.lock().unwrap().duration = Some(100_000_000_000);
+        r.h.seek_music(
+            SeekMode::Absolute,
+            100_000,
+            "r-oor".into(),
+            id.0.to_string(),
+        );
+        r.pump();
+        assert!(r.calls().is_empty());
+        assert_eq!(r.telemetry().pop().unwrap().last_seek_err, "out_of_range");
+
+        // Устаревший playback_id -> stale_playback.
+        r.h.seek_music(SeekMode::Absolute, 10_000, "r-stale".into(), "999".into());
+        r.pump();
+        assert!(r.calls().is_empty());
+        assert_eq!(r.telemetry().pop().unwrap().last_seek_err, "stale_playback");
+
+        // Второй seek пока первый в полёте -> busy.
+        r.h.seek_music(SeekMode::Absolute, 20_000, "r-a".into(), id.0.to_string());
+        r.pump();
+        r.calls();
+        r.h.seek_music(SeekMode::Absolute, 30_000, "r-b".into(), id.0.to_string());
+        r.pump();
+        assert!(r.calls().is_empty());
+        assert_eq!(r.telemetry().pop().unwrap().last_seek_err, "busy");
+    }
+
+    #[test]
+    fn seek_on_paused_stays_paused_and_silent() {
+        let mut r = Rig::new();
+        r.fake.lock().unwrap().duration = Some(200_000_000_000);
+        r.fake.lock().unwrap().seek_ok = true;
+        let id = r.h.play(Music, urls(&["http://192.168.1.50/book.mp3"]));
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(1));
+        r.h.pause(Music);
+        r.pump();
+        r.telemetry();
+        r.calls();
+
+        r.h.seek_music(
+            SeekMode::Absolute,
+            120_000,
+            "r-pause".into(),
+            id.0.to_string(),
+        );
+        r.pump();
+        r.calls();
+        r.state_changed(Music, GstState::Paused);
+        // На паузе НЕ вызывается out_resume и Playing — полная тишина до resume!
+        assert_eq!(r.calls(), ["ch0 seek 120000000000", "ch0 out discard"]);
+        assert_eq!(r.h.state(Music), Paused);
+        let t = r.telemetry().pop().unwrap();
+        assert!(t.last_seek_ok);
+        assert_eq!(t.last_seek_pos_ms, 120_000);
+    }
+
+    #[test]
+    fn seek_failure_recovers_playback_and_music_seek_keeps_announce_intact() {
+        let mut r = Rig::new();
+        r.fake.lock().unwrap().duration = Some(200_000_000_000);
+        r.fake.lock().unwrap().seek_ok = false;
+        let mid = r.h.play(Music, urls(&["http://192.168.1.50/a.mp3"]));
+        let _aid = r.h.play(Announce, urls(&["/tts.wav"]));
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(1));
+        r.out_ch(Announce, OutEvent::Started(1));
+        r.fake.lock().unwrap().played_ms = 25_000;
+        r.telemetry();
+        r.calls();
+
+        // Music seek падает (seek_ok=false) -> восстанавливает воспроизведение с 0 и НЕ трогает ch1 (Announce).
+        r.h.seek_music(
+            SeekMode::Absolute,
+            80_000,
+            "r-fail".into(),
+            mid.0.to_string(),
+        );
+        r.pump();
+        let pre_calls = r.calls();
+        assert!(!pre_calls.iter().any(|c| c.starts_with("ch1")));
+        // Старое PlayedOut(1) от разрушенного поколения должно игнорироваться (I5).
+        r.out_ch(Music, OutEvent::PlayedOut(1));
+        assert_eq!(r.h.state(Music), Playing);
+
+        r.state_changed(Music, GstState::Paused);
+        let post_calls = r.calls();
+        assert!(!post_calls.iter().any(|c| c.starts_with("ch1")));
+        assert!(post_calls.iter().any(|c| c == "ch0 out resume"));
+        assert!(post_calls.iter().any(|c| c == "ch0 Playing"));
+        let t = r.telemetry().pop().unwrap();
+        assert!(!t.last_seek_ok);
+        assert_eq!(t.last_seek_err, "seek_failed");
+        assert_eq!(t.last_seek_pos_ms, 0);
+        assert_eq!(r.h.state(Announce), Playing);
+    }
+
+    #[test]
+    fn seek_regression_pause_inflight_dedup_draining_and_validation() {
+        let mut r = Rig::new();
+        {
+            let mut f = r.fake.lock().unwrap();
+            f.duration = Some(180_000 * 1_000_000);
+            f.seek_ok = true;
+        }
+        let id1 = r.h.play(Music, vec!["http://x/1.flac".into()]);
+        r.pump();
+        r.state_changed(Music, GstState::Playing);
+        r.out_ch(Music, OutEvent::Started(1));
+        r.telemetry();
+        r.calls();
+
+        // 1) Неверный режим и отрицательный Absolute отклоняются без прерывания.
+        r.h.seek_music(SeekMode::Invalid, 10_000, "r-badmode".into(), id1.0.to_string());
+        r.pump();
+        let t = r.telemetry().pop().unwrap();
+        assert!(!t.last_seek_ok);
+        assert_eq!(t.last_seek_err, "invalid_mode");
+
+        r.h.seek_music(SeekMode::Absolute, -5_000, "r-negabs".into(), id1.0.to_string());
+        r.pump();
+        let t = r.telemetry().pop().unwrap();
+        assert!(!t.last_seek_ok);
+        assert_eq!(t.last_seek_err, "out_of_range");
+        assert!(r.calls().is_empty());
+
+        // 2) Pause во время выполняющегося seek -> после завершения seek остаётся на паузе (BLOCKER #2).
+        r.h.seek_music(SeekMode::Absolute, 50_000, "r-a".into(), id1.0.to_string());
+        r.pump();
+        // Повтор того же request_id пока seek в полёте НЕ возвращает busy.
+        r.h.seek_music(SeekMode::Absolute, 50_000, "r-a".into(), id1.0.to_string());
+        r.pump();
+        let t_inflight = r.telemetry().pop().unwrap();
+        assert!(t_inflight.seeking);
+        assert_ne!(t_inflight.last_seek_err, "busy");
+
+        // Пауза во время seek.
+        r.h.pause(Music);
+        r.pump();
+        r.calls();
+        r.state_changed(Music, GstState::Paused);
+        let post_calls = r.calls();
+        assert!(!post_calls.iter().any(|c| c == "ch0 out resume"));
+        assert!(!post_calls.iter().any(|c| c == "ch0 Playing"));
+        assert_eq!(r.h.state(Music), Paused);
+        let t_done = r.telemetry().pop().unwrap();
+        assert!(t_done.last_seek_ok);
+        assert_eq!(t_done.last_seek_req, "r-a");
+        assert_eq!(t_done.last_seek_pos_ms, 50_000);
+
+        // 3) Кэш дедупликации A -> B -> A не применяет A повторно.
+        r.h.seek_music(SeekMode::Relative, 10_000, "r-b".into(), id1.0.to_string());
+        r.pump();
+        r.state_changed(Music, GstState::Paused);
+        r.telemetry();
+        r.calls();
+        r.h.seek_music(SeekMode::Absolute, 50_000, "r-a".into(), id1.0.to_string());
+        r.pump();
+        assert!(r.calls().is_empty(), "cached request r-a must not re-seek");
+        let t_cached = r.telemetry().pop().unwrap();
+        assert!(t_cached.last_seek_ok);
+        assert_eq!(t_cached.last_seek_req, "r-a");
+        assert_eq!(t_cached.last_seek_pos_ms, 50_000);
+
+        // 4) Pause/Resume во время EOS draining не трогают закрытый GStreamer pipeline.
+        r.h.resume(Music);
+        r.pump();
+        r.out_ch(Music, OutEvent::Started(3));
+        r.msg(Music, Msg::Eos);
+        r.calls();
+        r.h.pause(Music);
+        r.pump();
+        let drain_pause = r.calls();
+        assert!(drain_pause.iter().any(|c| c == "ch0 out pause"));
+        assert!(!drain_pause.iter().any(|c| c == "ch0 Paused"));
+        r.h.resume(Music);
+        r.pump();
+        let drain_resume = r.calls();
+        assert!(drain_resume.iter().any(|c| c == "ch0 out resume"));
+        assert!(!drain_resume.iter().any(|c| c == "ch0 Playing"));
+
+        // 5) На новом play_id старый request_id с чужим playback_id отклоняется как stale_playback.
+        let id2 = r.h.play(Music, vec!["http://x/2.flac".into()]);
+        r.pump();
+        r.state_changed(Music, GstState::Playing);
+        r.telemetry();
+        r.h.seek_music(SeekMode::Absolute, 10_000, "r-a".into(), id1.0.to_string());
+        r.pump();
+        let t_stale = r.telemetry().pop().unwrap();
+        assert!(!t_stale.last_seek_ok);
+        assert_eq!(t_stale.last_seek_err, "stale_playback");
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn earcon_bypasses_floor_and_uses_earcon_gain() {
+        let mut r = Rig::new();
+        r.h.set_earcon_gain(1.0);
+        r.pump();
+        assert_eq!(r.fake.lock().unwrap().earcon_gain, 1.0);
+
+        r.h.play_earcon("/spotter_start.opus".into());
+        r.pump();
+        {
+            let f = r.fake.lock().unwrap();
+            assert_eq!(f.last_bypass_floor, Some(true));
+            assert!(f.assist_gain.is_none());
+        }
+
+        r.h.play_speech("/answer.wav".into());
+        r.pump();
+        {
+            let f = r.fake.lock().unwrap();
+            assert_eq!(f.last_bypass_floor, Some(true));
+            assert!(f.assist_gain.is_some());
+        }
+
+        r.h.play(Music, vec!["http://x/track.flac".into()]);
+        r.pump();
+        {
+            let f = r.fake.lock().unwrap();
+            assert_eq!(f.last_bypass_floor, Some(false));
+            assert!(f.assist_gain.is_none());
+        }
+
+        r.h.set_earcon_gain(0.0);
+        r.pump();
+        assert_eq!(r.fake.lock().unwrap().earcon_gain, 0.0);
     }
 }

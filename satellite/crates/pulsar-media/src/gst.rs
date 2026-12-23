@@ -49,10 +49,11 @@ const MSG_WARNING: u32 = 1 << 2;
 const MSG_BUFFERING: u32 = 1 << 5;
 const MSG_STATE_CHANGED: u32 = 1 << 6;
 const MSG_CLOCK_LOST: u32 = 1 << 10;
+const MSG_DURATION_CHANGED: u32 = 1 << 18;
 
 const FORMAT_TIME: c_int = 3;
-// GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT
-const SEEK_FLAG_FLUSH_KEY_UNIT: c_int = (1 << 0) | (1 << 2);
+// GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_ACCURATE
+const SEEK_FLAG_FLUSH_ACCURATE: c_int = (1 << 0) | (1 << 1);
 
 // Static plugins compiled into libquasar_gstreamer.so that playbin needs for our formats.
 const PLUGINS: [&str; 24] = [
@@ -169,6 +170,7 @@ pub(crate) struct Api {
     object_unref: unsafe extern "C" fn(Gp),
     bin_get_by_name: unsafe extern "C" fn(Gp, *const c_char) -> Gp,
     element_query_position: Option<unsafe extern "C" fn(Gp, c_int, *mut i64) -> c_int>,
+    element_query_duration: Option<unsafe extern "C" fn(Gp, c_int, *mut i64) -> c_int>,
     element_seek_simple: Option<unsafe extern "C" fn(Gp, c_int, c_int, i64) -> c_int>,
 }
 
@@ -272,6 +274,7 @@ fn load_api() -> Option<Api> {
         let free = req(&glib, c"g_free", &mut ok);
         let quark_try_string = opt(&glib, c"g_quark_try_string");
         let element_query_position = opt(&gst, c"gst_element_query_position");
+        let element_query_duration = opt(&gst, c"gst_element_query_duration");
         let element_seek_simple = opt(&gst, c"gst_element_seek_simple");
         let init_check = req(&gst, c"gst_init_check", &mut ok);
         let parse_launch = req(&gst, c"gst_parse_launch", &mut ok);
@@ -313,6 +316,7 @@ fn load_api() -> Option<Api> {
             object_unref: object_unref?,
             bin_get_by_name: bin_get_by_name?,
             element_query_position,
+            element_query_duration,
             element_seek_simple,
             _iconv: iconv,
             _glib: glib,
@@ -608,15 +612,23 @@ impl Pipeline {
         (unsafe { f(self.el.as_ptr(), FORMAT_TIME, &mut pos) } != 0).then_some(pos)
     }
 
+    /// Длительность текущего элемента в нс; None для live-потоков или при ошибке запроса.
+    pub(crate) fn query_duration(&self) -> Option<i64> {
+        let f = self.api.element_query_duration?;
+        let mut dur = 0i64;
+        // SAFETY: live element, out-pointer to a local.
+        (unsafe { f(self.el.as_ptr(), FORMAT_TIME, &mut dur) } != 0 && dur > 0).then_some(dur)
+    }
+
     pub(crate) fn can_seek(&self) -> bool {
         self.api.element_seek_simple.is_some()
     }
 
-    /// Flushing key-unit seek to `pos` ns; false when refused (or without the symbol).
+    /// Flushing accurate seek to `pos` ns; false when refused (or without the symbol).
     pub(crate) fn seek(&self, pos: i64) -> bool {
         self.api.element_seek_simple.is_some_and(|f| {
             // SAFETY: live element, GstFormat / GstSeekFlags values.
-            unsafe { f(self.el.as_ptr(), FORMAT_TIME, SEEK_FLAG_FLUSH_KEY_UNIT, pos) != 0 }
+            unsafe { f(self.el.as_ptr(), FORMAT_TIME, SEEK_FLAG_FLUSH_ACCURATE, pos) != 0 }
         })
     }
 
@@ -699,6 +711,7 @@ impl Message {
                 Msg::StateChanged { new }
             }
             MSG_CLOCK_LOST => Msg::ClockLost,
+            MSG_DURATION_CHANGED => Msg::DurationChanged,
             _ => Msg::Other,
         }
     }

@@ -275,6 +275,16 @@ fn stt_stop_words() {
         "Yasmina, стоп!",
         "Ясмина, stop!",
         "stop, хватит",
+        "Домовой, всё",
+        "Домовой все",
+        "Домовой отключись!",
+        "выключись",
+        "отбой",
+        "Домовой, отмена",
+        "Домовой, не надо",
+        "не надо",
+        "Домовой, ничего",
+        "Домовой, молчи",
     ] {
         assert!(stt_stop(text), "{text:?}");
     }
@@ -305,6 +315,14 @@ fn stt_stop_words() {
         "enough",
         "Alice",
         "Alice, Alisa, stop!",
+        "всё хорошо",
+        "все",
+        "ничего",
+        "молчи",
+        "все ничего отмена",
+        "Домовой, всё выключи",
+        "отключись от вайфая",
+        "не надо музыки",
     ] {
         assert!(!stt_stop(text), "{text:?}");
     }
@@ -968,6 +986,15 @@ impl Drop for TmpDir {
 
 fn strings(l: &[&str]) -> Vec<String> {
     l.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// A saved "oww" without installed models drives "yandex"; the saved choice stays "oww".
+#[test]
+fn effective_engine_falls_back_in_memory_only() {
+    assert_eq!(effective_engine("oww", true), "oww");
+    assert_eq!(effective_engine("oww", false), "yandex");
+    assert_eq!(effective_engine("yandex", true), "yandex");
+    assert_eq!(effective_engine("yandex", false), "yandex");
 }
 
 #[test]

@@ -682,6 +682,11 @@ impl Engine {
         self.frame
     }
 
+    /// True when VQE output channel `ty` is present in the preset's output mask.
+    pub fn has_output(&self, ty: i32) -> bool {
+        (0..32).contains(&ty) && (self.outputs & (1u32 << ty)) != 0
+    }
+
     /// One VQE chunk; false after an error (logged).
     pub fn process(&mut self, mics: &[f32], spk: &[f32]) -> bool {
         self.vqe

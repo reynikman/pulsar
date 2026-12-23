@@ -281,13 +281,43 @@ pub fn stt_stop(text: &str) -> bool {
             || matches!(c, '«' | '»' | '\u{2010}'..='\u{2027}' | '‹' | '›')
     };
     let mut words = text.split(sep).filter(|w| !w.is_empty()).peekable();
-    words.next_if(|w| {
-        matches!(
-            *w,
-            "алиса" | "яндекс" | "alisa" | "alice" | "yandex" | "yasmina" | "ясмина"
-        )
-    });
-    words.peek().is_some() && words.all(|w| matches!(w, "стоп" | "хватит" | "stop"))
+    let has_wake = words
+        .next_if(|w| {
+            matches!(
+                *w,
+                "алиса"
+                    | "яндекс"
+                    | "домовой"
+                    | "alisa"
+                    | "alice"
+                    | "yandex"
+                    | "yasmina"
+                    | "ясмина"
+                    | "domovoy"
+            )
+        })
+        .is_some();
+    let rest: Vec<&str> = words.collect();
+    if rest.is_empty() {
+        return false;
+    }
+    // Повторяемые стоп-слова («стоп, стоп», «хватит, стоп») работают всегда.
+    if rest
+        .iter()
+        .all(|w| matches!(*w, "стоп" | "хватит" | "stop"))
+    {
+        return true;
+    }
+    // Однозначные команды отмены диалога (1–2 слова) работают с обращением или без.
+    if matches!(
+        rest.as_slice(),
+        ["отбой"] | ["отмена"] | ["отключись"] | ["выключись"] | ["закройся"] | ["не", "надо"]
+    ) {
+        return true;
+    }
+    // Контекстно-зависимые слова («всё», «ничего», «молчи») закрывают диалог только с явным
+    // обращением («Домовой, всё»), чтобы не ломать ответы на вопросы ассистента («Какие лампы? — Все»).
+    has_wake && matches!(rest.as_slice(), ["всё"] | ["все"] | ["ничего"] | ["молчи"])
 }
 
 /// Окно после wake word, открывшего этот диалог (у диалога от кнопки, продолжения и HA окна нет).
@@ -698,6 +728,16 @@ pub fn wake_word_id_ok(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'))
+}
+
+/// The engine that actually drives detection: a saved "oww" whose models are not installed is
+/// used as "yandex" in memory; the saved choice itself is left alone.
+pub fn effective_engine(saved: &str, oww_ready: bool) -> &str {
+    if saved == "oww" && !oww_ready {
+        "yandex"
+    } else {
+        saved
+    }
 }
 
 /// Модели активации в `models`: какие слова есть, решает прошивка. Модель — каталог со всеми

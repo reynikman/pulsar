@@ -64,6 +64,9 @@ pub(super) mod key {
     pub const SELECT_LANGUAGE: u32 = 45;
     pub const SELECT_THINKING_SOUND: u32 = 46;
     pub const NUMBER_ASSIST_GAIN: u32 = 47;
+    pub const SELECT_WAKE_ENGINE: u32 = 48;
+    pub const TEXT_MUSIC_STATUS: u32 = 49;
+    pub const ACTION_MEDIA_SEEK: u32 = 50;
 }
 
 /// aioesphomeapi VoiceAssistantFeature: voice assistant, API audio, timers, announce, start
@@ -160,12 +163,14 @@ pub(super) struct Cache {
     zigbee_mode: StrState,
     zigbee_status: StrState,
     bt_status: StrState,
+    music_status: StrState,
     music_viz: StrState,
     thinking_sound: StrState,
     case_color: StrState,
     clock_music: StrState,
     clock_format: StrState,
     language: StrState,
+    wake_engine: StrState,
     pub(super) light: LightState,
     rssi: FloatState,
     ip: Option<Ipv4Addr>,
@@ -204,12 +209,14 @@ impl Cache {
             zigbee_mode: StrState::default(),
             zigbee_status: StrState::default(),
             bt_status: StrState::default(),
+            music_status: StrState::default(),
             music_viz: StrState::default(),
             thinking_sound: StrState::default(),
             case_color: StrState::default(),
             clock_music: StrState::default(),
             clock_format: StrState::default(),
             language: StrState::default(),
+            wake_engine: StrState::default(),
             light: LightState::default(),
             rssi: FloatState::default(),
             ip: None,
@@ -542,6 +549,17 @@ impl Server {
                 cfg,
             ));
         }
+        // Not clock-related: every station that has more than one engine can pick between them.
+        if self.cfg.wake_engines.len() > 1 {
+            out.push(select(
+                "wake_engine",
+                key::SELECT_WAKE_ENGINE,
+                "Wake engine",
+                "mdi:account-voice",
+                &self.cfg.wake_engines,
+                cfg,
+            ));
+        }
         let mut w = Writer::new();
         entity_head(&mut w, "firmware", key::UPDATE, "Firmware");
         w.u32(7, ENTITY_CATEGORY_CONFIG, false);
@@ -657,6 +675,12 @@ impl Server {
             "mdi:ip-network",
         ));
         out.push(text("version", key::TEXT_VERSION, "Version", "mdi:new-box"));
+        out.push(text(
+            "music_status",
+            key::TEXT_MUSIC_STATUS,
+            "Music status",
+            "mdi:music-note",
+        ));
         if self.cfg.bluetooth {
             out.push(text(
                 "bluetooth",
@@ -760,6 +784,16 @@ impl Server {
                 &[("action", SERVICE_ARG_STRING)],
             ));
         }
+        out.push(action(
+            "media_seek",
+            key::ACTION_MEDIA_SEEK,
+            &[
+                ("mode", SERVICE_ARG_STRING),
+                ("value_ms", SERVICE_ARG_INT),
+                ("request_id", SERVICE_ARG_STRING),
+                ("playback_id", SERVICE_ARG_STRING),
+            ],
+        ));
         out.push((msg::LIST_DONE, Writer::new()));
         for (t, w) in &out {
             self.send_msg(id, *t, w);
@@ -1017,6 +1051,14 @@ impl Server {
                 to,
             );
         }
+        if self.cfg.wake_engines.len() > 1 {
+            self.send_cached_str(
+                msg::SELECT_STATE,
+                key::SELECT_WAKE_ENGINE,
+                |c| &c.wake_engine,
+                to,
+            );
+        }
         if has_clock {
             self.send_cached_str(
                 msg::SELECT_STATE,
@@ -1056,6 +1098,12 @@ impl Server {
                 to,
             );
         }
+        self.send_cached_str(
+            msg::TEXT_SENSOR_STATE,
+            key::TEXT_MUSIC_STATUS,
+            |c| &c.music_status,
+            to,
+        );
     }
 
     /// Reads RSSI and the IP into the cache (once at start, then on the 60 s timer only: a
@@ -1227,6 +1275,7 @@ impl Server {
                     SelectId::ClockMusic => key::SELECT_CLOCK_MUSIC,
                     SelectId::ClockFormat => key::SELECT_CLOCK_FORMAT,
                     SelectId::Language => key::SELECT_LANGUAGE,
+                    SelectId::WakeEngine => key::SELECT_WAKE_ENGINE,
                 };
                 if on
                     && (has_clock
@@ -1247,6 +1296,7 @@ impl Server {
                     SelectId::ClockMusic => &mut c.clock_music,
                     SelectId::ClockFormat => &mut c.clock_format,
                     SelectId::Language => &mut c.language,
+                    SelectId::WakeEngine => &mut c.wake_engine,
                 };
                 *s = StrState { has: true, v };
             }
@@ -1265,6 +1315,18 @@ impl Server {
                     }
                     self.cache.bt_status = StrState { has: true, v };
                 }
+            }
+            Publish::TextSensor(TextSensorId::MusicStatus, v) => {
+                if on {
+                    self.send_str(
+                        msg::TEXT_SENSOR_STATE,
+                        key::TEXT_MUSIC_STATUS,
+                        &v,
+                        true,
+                        None,
+                    );
+                }
+                self.cache.music_status = StrState { has: true, v };
             }
             Publish::Light(st) => {
                 c.light = st;

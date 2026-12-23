@@ -52,6 +52,12 @@ impl Controller {
                 seconds,
             } => self.on_led_show(effect, &color, seconds),
             ApiEvent::Bt { action } => self.on_bt_action(&action),
+            ApiEvent::MediaSeek {
+                mode,
+                value_ms,
+                request_id,
+                playback_id,
+            } => self.on_media_seek(&mode, value_ms, request_id, playback_id),
             ApiEvent::Time { epoch, posix_tz } => self.on_time(epoch, &posix_tz),
             ApiEvent::Restart => self.on_restart(),
             ApiEvent::VoiceStartFailed { run } => self.on_voice_start_failed(run),
@@ -102,6 +108,7 @@ impl Controller {
         api.publish_select(SelectId::ClockMusic, &self.st.clock_music);
         api.publish_select(SelectId::ClockFormat, &self.st.clock_format);
         api.publish_select(SelectId::Language, self.st.language.label());
+        api.publish_select(SelectId::WakeEngine, &self.wake_engine);
         api.publish_select(SelectId::CaseColor, self.case_color_option());
         if let Some(z) = &self.zigbee {
             api.publish_select(
@@ -115,6 +122,9 @@ impl Controller {
             let state = bt.state();
             api.publish_switch(SwitchId::Bluetooth, state.enabled);
             api.publish_text_sensor(TextSensorId::Bluetooth, &state.status);
+        }
+        if !self.music_status_json.is_empty() {
+            api.publish_text_sensor(TextSensorId::MusicStatus, &self.music_status_json);
         }
         api.publish_light(&self.st.light);
         if self.last_lux_published >= 0.0 {
@@ -347,6 +357,20 @@ impl Controller {
                     self.persist();
                 }
                 self.api.publish_select(id, self.st.thinking_sound_label());
+            }
+            SelectId::WakeEngine => {
+                if option != "yandex" && option != "oww" {
+                    return;
+                }
+                // The detector thread is already running; this only decides whether its hits are
+                // forwarded as wake words, so switching is instant and reversible.
+                self.st.wake_engine = option.clone();
+                self.wake_engine =
+                    logic::effective_engine(&self.st.wake_engine, self.oww_ready).to_owned();
+                self.mic.set_oww(self.wake_engine == "oww");
+                self.persist();
+                self.api.publish_select(id, &self.wake_engine);
+                info!("wake engine -> {}", self.wake_engine);
             }
             SelectId::MusicViz => {
                 self.leds.set_music_style(option.clone());

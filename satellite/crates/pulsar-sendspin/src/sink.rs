@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use log::{debug, error, info};
+use log::{error, info, warn};
 use pulsar_alsa::{Format, HwRequest, Pcm};
 use pulsar_core::i18n::language;
 use pulsar_core::model::Model;
@@ -338,6 +338,8 @@ impl Sink {
         if finish_us != 0 {
             report = frames_done.wrapping_add(io.discarded);
             io.discarded = 0;
+        } else if frames_done > 0 {
+            io.discarded = io.discarded.wrapping_add(frames_done);
         }
         drop(io);
         if lost && frames_done == 0 {
@@ -575,7 +577,7 @@ impl Io {
             }
             match r {
                 Ok(()) => {
-                    debug!(
+                    warn!(
                         "{}",
                         if err == -libc::EPIPE {
                             messages::underrun_recovered(language())

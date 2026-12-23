@@ -77,6 +77,28 @@ fn grid_step(v: f32, grid: i32, up: bool) -> f32 {
     point.clamp(0, grid) as f32 / grid as f32
 }
 
+/// Minimum hardware ALSA Master level on Station Mini 2 so wake/cancel earcons and assistant
+/// speech (`play_speech`) stay clearly audible in a living room even when music is at 10%–50%.
+pub const MINI2_EARCON_FLOOR: f32 = 0.55;
+
+/// Split a user volume `v` (0..1) into `(hw_master_vol, software_gain)`.
+/// On Station Mini 2, for `0 < v < 0.55`, hardware ALSA Master is held at `0.55` regardless of
+/// `muted` (mute is applied independently) and regular audio channels are attenuated in software
+/// by the exact softvol dB difference so earcons and speech can bypass this floor cleanly.
+pub fn mini2_volume_split(model: &Model, v: f32) -> (f32, f32) {
+    let v = clamp_unit(v);
+    if v <= 0.0 {
+        return (0.0, 0.0);
+    }
+    if model.codename == "station-mini2" && !model.software_volume && v < MINI2_EARCON_FLOOR {
+        let raw_v = to_raw(model, v);
+        let raw_floor = to_raw(model, MINI2_EARCON_FLOOR);
+        let db = 60.0 * (raw_v - raw_floor) as f64 / 255.0;
+        return (MINI2_EARCON_FLOOR, 10f64.powf(db / 20.0) as f32);
+    }
+    (v, master_gain(model, v))
+}
+
 /// Master gain of a software-volume model (the Mini): the controller applies the volume to the
 /// player channels itself because the hardware "Master" does not attenuate the output. The gain is
 /// derived from the same curve as the softvol of the other models (60 dB from raw 0 to 255), so a
@@ -179,5 +201,25 @@ mod tests {
         assert_eq!(legacy_raw(f32::NAN), 255);
         assert_eq!(legacy_volume(255), 1.0);
         assert_eq!(legacy_volume(0), 0.0);
+    }
+
+    #[test]
+    fn mini2_volume_split_holds_earcon_floor_below_55_percent() {
+        let mini2 = model_from_compatible(b"yandex,station-mini2\0").unwrap();
+        assert_eq!(mini2_volume_split(mini2, 0.0), (0.0, 0.0));
+        let (hw10, sw10) = mini2_volume_split(mini2, 0.10);
+        assert_eq!(hw10, MINI2_EARCON_FLOOR);
+        let expected_db = 60.0 * (to_raw(mini2, 0.10) - to_raw(mini2, 0.55)) as f64 / 255.0;
+        let expected_sw = 10f64.powf(expected_db / 20.0) as f32;
+        assert!((sw10 - expected_sw).abs() < 1e-5);
+        let (hw25, sw25) = mini2_volume_split(mini2, 0.25);
+        assert_eq!(hw25, MINI2_EARCON_FLOOR);
+        assert!(sw25 > sw10 && sw25 < 1.0);
+        assert_eq!(mini2_volume_split(mini2, 0.55), (0.55, 1.0));
+        assert_eq!(mini2_volume_split(mini2, 0.70), (0.70, 1.0));
+
+        // Other hardware-volume models are unaffected.
+        let midi = model_from_compatible(b"yandex,cucumber\0").unwrap();
+        assert_eq!(mini2_volume_split(midi, 0.10), (0.10, 1.0));
     }
 }

@@ -4,7 +4,7 @@ use log::debug;
 use pulsar_core::i18n::language;
 use pulsar_core::{ClockShot, now_ms};
 use pulsar_esphome::{MediaCommand, MediaCommandRequest};
-use pulsar_media::{Channel, PlayState};
+use pulsar_media::{Channel, MusicTelemetry, PlayState, SeekMode};
 use pulsar_sendspin::SendspinEvent;
 
 use super::logic::{self, cxx_max, cxx_min};
@@ -31,15 +31,24 @@ impl Controller {
     /// mute also zeroes the software gains of both playback channels and Sendspin. On models
     /// without a usable ALSA master (the Mini) this is also where the master volume is applied.
     pub(super) fn apply_gains(&self) {
-        let master = pulsar_core::volume::master_gain(self.model, self.st.volume);
-        let music = if self.st.muted {
+        let (_, eff_gain) = pulsar_core::volume::mini2_volume_split(self.model, self.st.volume);
+        let silent = self.st.muted || self.st.volume <= 0.0;
+        let music = if silent {
             0.0
         } else {
-            master * if self.ducked { DUCK_GAIN } else { 1.0 }
+            eff_gain * if self.ducked { DUCK_GAIN } else { 1.0 }
+        };
+        let announce = if silent { 0.0 } else { eff_gain };
+        let earcon = if silent {
+            0.0
+        } else if self.model.software_volume {
+            eff_gain
+        } else {
+            1.0
         };
         self.player.set_channel_gain(Channel::Music, music);
-        self.player
-            .set_channel_gain(Channel::Announce, if self.st.muted { 0.0 } else { master });
+        self.player.set_channel_gain(Channel::Announce, announce);
+        self.player.set_earcon_gain(earcon);
         if let Some(ss) = &self.sendspin {
             ss.set_duck_gain(music);
         }
@@ -105,7 +114,8 @@ impl Controller {
     pub(super) fn set_volume(&mut self, v: f32, feedback: bool) {
         let before = (self.st.volume, self.st.muted);
         self.st.volume = cxx_min(1.0, cxx_max(0.0, v));
-        self.mixer.set_volume(self.st.volume);
+        let (hw_vol, _) = pulsar_core::volume::mini2_volume_split(self.model, self.st.volume);
+        self.mixer.set_volume(hw_vol);
         if self.st.muted && feedback {
             self.st.muted = false;
             self.mixer.set_muted(false);
@@ -305,5 +315,68 @@ impl Controller {
                 self.clock.music_frame(f, true);
             }
         }
+    }
+
+    pub(super) fn on_media_seek(
+        &mut self,
+        mode: &str,
+        value_ms: i32,
+        request_id: String,
+        playback_id: String,
+    ) {
+        let seek_mode = if mode.eq_ignore_ascii_case("relative") {
+            SeekMode::Relative
+        } else if mode.eq_ignore_ascii_case("absolute") {
+            SeekMode::Absolute
+        } else {
+            SeekMode::Invalid
+        };
+        self.player
+            .seek_music(seek_mode, i64::from(value_ms), request_id, playback_id);
+    }
+
+    pub(super) fn publish_music_status(&mut self, t: &MusicTelemetry) {
+        self.music_status_seq = self.music_status_seq.wrapping_add(1);
+        let state = if t.seeking {
+            "seek"
+        } else {
+            match t.state {
+                PlayState::Idle | PlayState::Error => "idle",
+                PlayState::Loading => "load",
+                PlayState::Playing => "play",
+                PlayState::Paused => "pause",
+            }
+        };
+        // request_id уже проверен на входе в seek_music (<= 24 ASCII [A-Za-z0-9._-]);
+        // здесь проверяем инвариант без мутации, чтобы ключ дедупликации и поле rq совпадали 1-в-1.
+        let safe_req = if t.last_seek_req.len() <= 24
+            && t.last_seek_req
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            t.last_seek_req.as_str()
+        } else {
+            ""
+        };
+        let json = format!(
+            "{{\"v\":1,\"b\":\"{}\",\"q\":{},\"p\":{},\"s\":\"{}\",\"pos\":{},\"dur\":{},\"sk\":{},\"end\":\"{}\",\"rq\":\"{}\",\"rok\":{},\"rerr\":\"{}\",\"rpos\":{}}}",
+            self.boot_id,
+            self.music_status_seq,
+            t.play_id,
+            state,
+            t.position_ms,
+            t.duration_ms,
+            u8::from(t.seekable),
+            t.end_reason.as_str(),
+            safe_req,
+            u8::from(t.last_seek_ok),
+            t.last_seek_err,
+            t.last_seek_pos_ms,
+        );
+        self.music_status_json = json;
+        self.api.publish_text_sensor(
+            pulsar_esphome::TextSensorId::MusicStatus,
+            &self.music_status_json,
+        );
     }
 }
