@@ -634,7 +634,7 @@ impl Server {
             w.str(6, "dB", false);
             w.i32(7, 1, false);
             w.u32(10, STATE_CLASS_MEASUREMENT, false);
-            w.u32(12, ENTITY_CATEGORY_DIAGNOSTIC, false);
+            w.u32(13, ENTITY_CATEGORY_DIAGNOSTIC, false);
             out.push((msg::LIST_SENSOR, w));
         }
         if self.cfg.has_clock {
