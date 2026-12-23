@@ -77,9 +77,9 @@ fn grid_step(v: f32, grid: i32, up: bool) -> f32 {
     point.clamp(0, grid) as f32 / grid as f32
 }
 
-/// Minimum quiet-room speech/earcon level on Station Mini 2 (55% = -23.0 dB) so wake/cancel
-/// earcons and assistant speech stay clearly audible even when music is at 10%–50%.
-pub const MINI2_EARCON_FLOOR: f32 = 0.55;
+/// Minimum quiet-room speech/earcon level on Station Mini 2 (65% = -17.8 dB) so wake/cancel
+/// earcons and assistant speech stay comfortably audible from across the room even when music is low.
+pub const MINI2_EARCON_FLOOR: f32 = 0.65;
 
 /// Fixed ALSA `softvol` Master level on Station Mini 2 when `volume > 0`.
 /// Because Mini 2's hardware amp (`SPK Master Playback Volume`) is fixed at 255 (0 dB) and
@@ -257,10 +257,10 @@ mod tests {
             );
         }
 
-        // At 10% volume, earcon stays at 55% (-23.0 dB) while music is at 10% (-45.8 dB).
+        // At 10% volume, earcon stays at 65% (-17.8 dB) while music is at 10% (-45.8 dB).
         let (_, music10, earcon10) = mini2_channel_gains(mini2, 0.10);
-        assert!(earcon10 > music10 * 10.0);
-        assert!((20.0 * earcon10.log10() - (-23.0)).abs() < 0.2);
+        assert!(earcon10 > music10 * 20.0);
+        assert!((20.0 * earcon10.log10() - (-17.8)).abs() < 0.2);
 
         // Other hardware-volume models are unaffected.
         let midi = model_from_compatible(b"yandex,cucumber\0").unwrap();

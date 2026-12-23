@@ -15,14 +15,14 @@ pub const MINI2_MASTER_DB_RANGE: f32 = 51.0;
 ///
 /// Calibrated to live Mini 2 room measurements (`-98..-93 dBFS` silence, `-70.6..-70.1 dBFS` TV
 /// at vol 15–20, `-64.7 dBFS` loud rock on TV). Linearly interpolated in dB between breakpoints
-/// so speech smoothly tracks levels 5.5 -> 6.7 -> 8.1 -> 8.9 -> 9.5 -> 9.6 / 10 without jitter.
+/// so speech smoothly tracks levels 6.5 -> 7.2 -> 8.1 -> 8.9 -> 9.5 -> 9.6 / 10 without jitter.
 pub const SMART_VOLUME_CURVE: &[(f32, f32)] = &[
-    (-84.0, -23.0), // Quiet room (measured -98..-93 dBFS) -> ~5.5 / 10 (+0.0 dB)
-    (-78.0, -16.8), // Soft background / distant talk       -> ~6.7 / 10 (+6.2 dB)
-    (-70.0, -9.5),  // Medium TV vol 15-20 (-70 dBFS)       -> ~8.1 / 10 (+13.5 dB)
-    (-64.0, -5.5),  // Loud TV / music (-64.7 dBFS)         -> ~8.9 / 10 (+17.5 dB)
-    (-56.0, -2.5),  // Very loud room                       -> ~9.5 / 10 (+20.5 dB)
-    (-50.0, -2.0),  // Extreme noise ceiling                -> ~9.6 / 10 (+21.0 dB)
+    (-84.0, -17.8), // Quiet room (measured -98..-93 dBFS) -> ~6.5 / 10 (+0.0 dB)
+    (-78.0, -14.2), // Soft background / distant talk       -> ~7.2 / 10 (+3.6 dB)
+    (-70.0, -9.5),  // Medium TV vol 15-20 (-70 dBFS)       -> ~8.1 / 10 (+8.3 dB)
+    (-64.0, -5.5),  // Loud TV / music (-64.7 dBFS)         -> ~8.9 / 10 (+12.3 dB)
+    (-56.0, -2.5),  // Very loud room                       -> ~9.5 / 10 (+15.3 dB)
+    (-50.0, -2.0),  // Extreme noise ceiling                -> ~9.6 / 10 (+15.8 dB)
 ];
 
 /// Absolute ceiling for SmartVolume automatic speech target (even with positive user trim),
@@ -34,14 +34,14 @@ pub const AMBIENT_MIN_VALID_FRAMES: u16 = 30;
 /// Maximum age (ms) of an ambient estimate before it is treated as stale.
 pub const AMBIENT_MAX_AGE_MS: i64 = 30_000;
 
-/// Night mode relative attenuation (dB) and absolute ceiling (dB) so night replies never blast
-/// even if daytime speaker volume was left high.
-pub const NIGHT_ATTENUATION_DB: f32 = 6.0;
-pub const NIGHT_ABS_CEILING_DB: f32 = -23.0;
+/// Night mode relative attenuation (dB) and absolute ceiling (dB) so night replies stay genuinely
+/// quiet (~4.9/10, -26 dB) even after raising daytime floor to 6.5/10 or leaving volume high.
+pub const NIGHT_ATTENUATION_DB: f32 = 8.0;
+pub const NIGHT_ABS_CEILING_DB: f32 = -26.0;
 
 /// Temporary quiet-reply (whisper) relative attenuation (dB) and absolute ceiling (dB).
 pub const QUIET_REPLY_ATTENUATION_DB: f32 = 12.0;
-pub const QUIET_REPLY_ABS_CEILING_DB: f32 = -29.0;
+pub const QUIET_REPLY_ABS_CEILING_DB: f32 = -30.0;
 
 /// Snapshot of room ambient noise measured before wake word (excluding station playback).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,12 +345,12 @@ mod tests {
             ambient_epoch: 1,
         };
         let d = decide_speech_gain(m, &inp_low);
-        assert_eq!(d.gain_db, Some(-6.0));
-        assert_eq!(d.effective_db, -29.0);
+        assert_eq!(d.gain_db, Some(-8.2));
+        assert_eq!(d.effective_db, -26.0);
         assert_eq!(d.applied_boost_db, 0.0);
         assert_eq!(d.reason, SpeechReason::NightMode);
 
-        // Even if volume was left at 1.0 (0 dB), night mode enforces absolute cap -23 dB.
+        // Even if volume was left at 1.0 (0 dB), night mode enforces absolute cap -26 dB.
         let d_hi = decide_speech_gain(m, &SpeechPolicyInput { volume: 1.0, ..inp_low });
         assert!(d_hi.effective_db <= NIGHT_ABS_CEILING_DB);
         assert_eq!(d_hi.applied_boost_db, 0.0);
@@ -371,8 +371,8 @@ mod tests {
             ambient_epoch: 1,
         };
         let d = decide_speech_gain(m, &inp);
-        assert_eq!(d.gain_db, Some(-12.0));
-        assert_eq!(d.effective_db, -35.0);
+        assert_eq!(d.gain_db, Some(-12.2));
+        assert_eq!(d.effective_db, -30.0);
         assert_eq!(d.applied_boost_db, 0.0);
         assert_eq!(d.reason, SpeechReason::QuietReply);
 
@@ -389,19 +389,19 @@ mod tests {
             quiet_reply: false,
             smart_volume: true,
             muted: false,
-            volume: 0.1, // base_db = -23.0 dB (55%)
+            volume: 0.1, // base_db = -17.8 dB (65%)
             ambient: Some(ambient_at(-95.0, 10_000)),
             now_ms: 10_000,
             ambient_epoch: 1,
         };
 
-        // Quiet room (-95 dBFS): 0 dB boost, stays at -23.0 dB (~5.5/10).
+        // Quiet room (-95 dBFS): 0 dB boost, stays at -17.8 dB (~6.5/10).
         let dq = decide_speech_gain(m, &base_inp);
         assert_eq!(dq.gain_db, Some(0.0));
-        assert_eq!(dq.effective_db, -23.0);
+        assert_eq!(dq.effective_db, -17.8);
         assert_eq!(dq.reason, SpeechReason::BaseTrim);
 
-        // Medium TV (-70.0 dBFS, live room measurement at TV vol 15-20): +13.5 dB -> -9.5 dB (~8.1/10).
+        // Medium TV (-70.0 dBFS, live room measurement at TV vol 15-20): +8.3 dB -> -9.5 dB (~8.1/10).
         let dtv = decide_speech_gain(
             m,
             &SpeechPolicyInput {
@@ -411,10 +411,10 @@ mod tests {
         );
         assert_eq!(dtv.reason, SpeechReason::SmartVolume);
         assert_eq!(dtv.effective_db, -9.5);
-        assert_eq!(dtv.applied_boost_db, 13.5);
+        assert_eq!(dtv.applied_boost_db, 8.3);
         assert!(dtv.effective_level_10 >= 8.0 && dtv.effective_level_10 <= 8.2, "{dtv:?}");
 
-        // Loud TV / rock (-64.0 dBFS): +17.5 dB -> -5.5 dB (~8.9/10).
+        // Loud TV / rock (-64.0 dBFS): +12.3 dB -> -5.5 dB (~8.9/10).
         let dloud = decide_speech_gain(
             m,
             &SpeechPolicyInput {
@@ -423,7 +423,7 @@ mod tests {
             },
         );
         assert_eq!(dloud.effective_db, -5.5);
-        assert_eq!(dloud.applied_boost_db, 17.5);
+        assert_eq!(dloud.applied_boost_db, 12.3);
 
         // Extreme noise (-40 dBFS) + positive trim (+6 dB): SmartVolume stays capped at -2.0 dB.
         let dmax = decide_speech_gain(

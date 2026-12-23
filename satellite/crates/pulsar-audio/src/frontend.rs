@@ -1703,7 +1703,13 @@ fn processing(
                         let speech_end = level_hist.speech_end_ms();
                         let offset_ms = shared.command_offset_ms.load(Relaxed);
                         const OWW_PREROLL_MS: usize = 320;
-                        let default_after = (OWW_PREROLL_MS * SAMPLES_PER_MS).min(ring.stored());
+                        const OWW_PREROLL_SPK_ACTIVE_MS: usize = 96;
+                        let preroll_ms = if spk_quiet {
+                            OWW_PREROLL_MS
+                        } else {
+                            OWW_PREROLL_SPK_ACTIVE_MS
+                        };
+                        let default_after = (preroll_ms * SAMPLES_PER_MS).min(ring.stored());
                         let n = preroll_samples(Some(default_after), offset_ms, ring.stored());
                         let preroll = ring.tail(n);
                         let now = pulsar_core::now_ms();

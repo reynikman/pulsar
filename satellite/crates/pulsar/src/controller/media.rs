@@ -11,9 +11,11 @@ use super::logic::{self, Phase, cxx_max, cxx_min};
 use super::{Controller, DUCK_GAIN, Pending, SOUNDS};
 use crate::messages;
 
-/// Listening-phase music ceiling (-40 dB = 0.01) so loud 8-10/10 playback on Mini 2 drops out
-/// of the way of Whisper and speaker_id during dictation (+23.5 dB extra duck at 10/10).
+/// Listening-phase music ceiling (-40 dB = 0.01) for moderate volumes (< 70%).
 const LISTENING_MUSIC_CEILING: f32 = 0.01;
+/// At or above 70% (7/10), mute local music completely during `Phase::Listening` so heavy
+/// speaker excursion / AEC residual cannot degrade Whisper or `speaker_id`.
+const LISTENING_MUTE_VOLUME_THRESHOLD: f32 = 0.70;
 
 impl Controller {
     pub(super) fn update_duck(&mut self) {
@@ -55,7 +57,11 @@ impl Controller {
         let music = if silent {
             0.0
         } else if self.listening_ducked {
-            (eff_gain * DUCK_GAIN).min(LISTENING_MUSIC_CEILING)
+            if self.st.volume >= LISTENING_MUTE_VOLUME_THRESHOLD {
+                0.0
+            } else {
+                (eff_gain * DUCK_GAIN).min(LISTENING_MUSIC_CEILING)
+            }
         } else {
             eff_gain * if self.ducked { DUCK_GAIN } else { 1.0 }
         };
