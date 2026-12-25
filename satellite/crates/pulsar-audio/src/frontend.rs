@@ -30,6 +30,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::engine::{Engine, SPOTTER_RATE, VQE_BNR, VQE_OMNI, db_to_gain, to_s16};
 use crate::oww;
 use crate::spectrum::SpectrumAnalyzer;
+use crate::verify::{self, FloatRing, VerifyJob, VerifyMeta, VerifyMode, VerifyWorker};
 
 /// Wake word level window: 1.5 s in 32 ms blocks at 16 kHz, independent of VQE chunk size.
 /// Long enough to cover the phrase when the spotter confirms; the loudest blocks are the phrase.
@@ -61,9 +62,10 @@ const AMBIENT_PRE_WAKE_GUARD_SAMPLES: u64 = 16_000;
 const AMBIENT_SPK_ACTIVE_MSQ: f32 = 3.16e-5;
 /// Samples of one level window block: 32 ms at 16 kHz.
 const LEVEL_SAMPLES: usize = 512;
-/// Pre-roll ring: 1.024 s at 16 kHz (32 chunks of 32 ms, 64 of 16 ms on the Mini 3 and Mini),
-/// more than any wake word's confirmation delay.
-const PREROLL_SAMPLES: usize = 16384;
+/// Pre-roll ring: 1.536 s at 16 kHz (48 chunks of 32 ms, 96 of 16 ms on the Mini 3 and Mini),
+/// enough to cover confirmation delay plus silent LAN wake-word verification RTT without losing
+/// continuous command words spoken right after the wake word.
+const PREROLL_SAMPLES: usize = 24576;
 /// Сэмплов выхода VQE (входа спотера) в миллисекунде.
 const SAMPLES_PER_MS: usize = SPOTTER_RATE as usize / 1000;
 /// Конец речи для строки лога "wake anchor": самый новый блок окна уровня в пределах 20 дБ
@@ -85,6 +87,9 @@ pub enum FrontendEvent {
     /// rounded to 0.1 dB; -100 = no data.
     Wake {
         epoch: VoiceEpoch,
+        /// `Some(oww_gen)` for openWakeWord hits so switching wake engines invalidates queued
+        /// wakes in [`FrontendHandle::discard_stale_voice`]; `None` for the stock Yandex spotter.
+        oww_gen: Option<u32>,
         phrase: String,
         level_db: f32,
         /// Room ambient noise snapshot captured prior to the wake word (excluding station playback).
@@ -444,7 +449,12 @@ impl Shared {
 
     fn discard_stale_voice(&self, event: &FrontendEvent) -> bool {
         match event {
-            FrontendEvent::Wake { epoch, .. } if !self.accepts_voice(*epoch) => {
+            FrontendEvent::Wake { epoch, oww_gen, .. }
+                if !self.accepts_voice(*epoch)
+                    || oww_gen.is_some_and(|g| {
+                        !self.oww_on.load(Relaxed) || self.oww_gen.load(Relaxed) != g
+                    }) =>
+            {
                 self.wake_handled();
                 true
             }
@@ -947,6 +957,65 @@ pub(crate) fn oww_window_accepted(
     Ok((level_db, floor_db, false))
 }
 
+/// Relaxed acoustic pre-filter used ONLY when server-side verification (`domovoy-verify`) is
+/// enforcing. Still rejects single-block impulsive clicks, dead silence, and steady flat hum to
+/// avoid needless LAN requests, while forwarding quiet far-room speech (`-86..-77 dB`, SNR >= 7 dB)
+/// and speech over active local playback (`-80 dB`, SNR >= 3 dB) to GigaAM-v3-CTC.
+const OWW_VERIFY_QUIET_FLOOR_DB: f32 = -86.0;
+const OWW_VERIFY_QUIET_MIN_SNR_DB: f32 = 7.0;
+const OWW_VERIFY_QUIET_MIN_ACTIVE_BLOCKS: usize = 3;
+const OWW_VERIFY_SPK_FLOOR_DB: f32 = -80.0;
+const OWW_VERIFY_SPK_MIN_SNR_DB: f32 = 3.0;
+
+pub(crate) fn oww_window_accepted_for_verify(
+    h: &[f32; LEVEL_CHUNKS],
+    spk_quiet: bool,
+) -> Result<(f32, f32, bool), &'static str> {
+    let level_db = wake_level_db(h);
+    let floor_db = wake_floor_db(h);
+    let mut sum_e = 0.0f64;
+    let mut max_e = 0.0f64;
+    for &v in h {
+        let e = f64::from(v.max(0.0));
+        sum_e += e;
+        if e > max_e {
+            max_e = e;
+        }
+    }
+    if sum_e > 0.0 && (max_e / sum_e) as f32 > OWW_MAX_IMPULSE_RATIO {
+        return Err("impulse");
+    }
+    let snr_db = level_db - floor_db;
+    if spk_quiet {
+        if level_db < OWW_VERIFY_QUIET_FLOOR_DB {
+            return Err("quiet");
+        }
+        let far_quiet = level_db < OWW_HARD_FLOOR_DB;
+        if far_quiet {
+            if snr_db < OWW_VERIFY_QUIET_MIN_SNR_DB {
+                return Err("low_snr");
+            }
+            let active_thresh_db = (floor_db + 6.0).max(-88.0);
+            let active_thresh_e = 10f32.powf(active_thresh_db / 10.0);
+            let active_blocks = h.iter().filter(|&&e| e >= active_thresh_e).count();
+            if active_blocks < OWW_VERIFY_QUIET_MIN_ACTIVE_BLOCKS {
+                return Err("short_burst");
+            }
+        } else if level_db < OWW_CLEAR_SPEECH_DB && snr_db < OWW_MIN_SNR_DB {
+            return Err("low_snr");
+        }
+        Ok((level_db, floor_db, far_quiet))
+    } else {
+        if level_db < OWW_VERIFY_SPK_FLOOR_DB {
+            return Err("quiet");
+        }
+        if level_db < OWW_CLEAR_SPEECH_DB && snr_db < OWW_VERIFY_SPK_MIN_SNR_DB {
+            return Err("low_snr");
+        }
+        Ok((level_db, floor_db, false))
+    }
+}
+
 fn mean_square(d: &[f32]) -> f32 {
     if d.is_empty() {
         return 0.0;
@@ -1110,7 +1179,12 @@ impl AmbientNoiseTracker {
         sum / block.len() as f32
     }
 
-    pub(crate) fn push_block(&mut self, end_sample: u64, fullband_energy: f32, speech_band_energy: f32) {
+    pub(crate) fn push_block(
+        &mut self,
+        end_sample: u64,
+        fullband_energy: f32,
+        speech_band_energy: f32,
+    ) {
         self.entries[self.pos] = (end_sample, fullband_energy, speech_band_energy);
         self.pos = (self.pos + 1) % AMBIENT_BLOCKS;
         if self.len < AMBIENT_BLOCKS {
@@ -1254,6 +1328,8 @@ pub(crate) struct PrerollRing {
     /// Slot the next chunk goes to.
     next: usize,
     filled: usize,
+    /// Monotonic generation bumped on every `clear()` so async verifiers detect discontinuities.
+    clear_gen: u64,
 }
 
 impl PrerollRing {
@@ -1264,6 +1340,7 @@ impl PrerollRing {
             frame,
             next: 0,
             filled: 0,
+            clear_gen: 0,
         }
     }
 
@@ -1300,6 +1377,11 @@ impl PrerollRing {
     pub(crate) fn clear(&mut self) {
         self.next = 0;
         self.filled = 0;
+        self.clear_gen = self.clear_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn clear_gen(&self) -> u64 {
+        self.clear_gen
     }
 
     /// Сэмплов в кольце.
@@ -1344,6 +1426,20 @@ fn preroll_samples(after: Option<usize>, shift_ms: i32, stored: usize) -> usize 
     };
     let n = a as i64 - i64::from(shift_ms) * SAMPLES_PER_MS as i64;
     n.clamp(0, stored as i64) as usize
+}
+
+/// Computes pre-roll length for an asynchronously verified OWW wake, keeping the anchor tied to
+/// `cand.end_sample` across OWW queue lag + HTTP RTT and safely clamping to a short continuous
+/// ring instead of returning 0.
+pub(crate) fn verified_preroll_samples(
+    default_after: usize,
+    age_samples: u64,
+    offset_ms: i32,
+    stored: usize,
+) -> usize {
+    let desired = default_after as i64 + age_samples.min(usize::MAX as u64) as i64
+        - i64::from(offset_ms) * SAMPLES_PER_MS as i64;
+    desired.clamp(0, stored as i64) as usize
 }
 
 /// Значение или "-" для None в строке лога "wake anchor".
@@ -1422,6 +1518,87 @@ fn processing(
     info!(
         "vqe_ha_channel: {} (id={ha_ch})",
         if ha_ch == VQE_BNR { "bnr" } else { "omni" }
+    );
+
+    // Independent OWW front-end config:
+    // - `/data/pulsar/oww/gain_db`: decoupled from HA `mic_gain_db` (default 0.0 dB prevents hard
+    //   clipping of loud/near speech inside openWakeWord's mel frontend).
+    // - `/data/pulsar/oww/channel`: `omni` (default) or `bnr` (for A/B testing Yandex VQE_GTCRN).
+    // - `/data/pulsar/oww/verify_url` (+ optional `verify_shadow`): silent LAN ASR verification.
+    let oww_dir = Path::new(oww::DIR);
+    let oww_gain_db = std::fs::read_to_string(oww_dir.join("gain_db"))
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && (0.0..=30.0).contains(v))
+        .unwrap_or(0.0);
+    let oww_gain = 10f32.powf(oww_gain_db / 20.0);
+    let mut oww_ch = match std::fs::read_to_string(oww_dir.join("channel")) {
+        Ok(raw) if raw.trim().eq_ignore_ascii_case("bnr") => VQE_BNR,
+        _ => VQE_OMNI,
+    };
+    if oww_ch != VQE_OMNI && !eng.has_output(oww_ch) {
+        warn!(
+            "oww channel: requested channel {oww_ch} unavailable in VQE preset, falling back to VQE_OMNI ({VQE_OMNI})"
+        );
+        oww_ch = VQE_OMNI;
+    }
+    let verify_mode = VerifyMode::load(oww_dir);
+    let mut verify_enforcing = false;
+    let mut verify_enforcing_broken = false;
+    let mut verify_shadow = false;
+    let verify_worker = match verify_mode {
+        VerifyMode::Off => None,
+        VerifyMode::Enforcing(ep) => match VerifyWorker::spawn(ep.clone()) {
+            Ok(w) => {
+                verify_enforcing = true;
+                info!("oww: server verifier active url={} mode=enforcing", ep.raw);
+                Some(w)
+            }
+            Err(e) => {
+                verify_enforcing_broken = true;
+                error!(
+                    "oww: mandatory server verifier failed to start ({e}); suppressing OWW wakes (fail-closed)"
+                );
+                None
+            }
+        },
+        VerifyMode::Shadow(ep) => match VerifyWorker::spawn(ep.clone()) {
+            Ok(w) => {
+                verify_shadow = true;
+                info!("oww: server verifier active url={} mode=shadow", ep.raw);
+                Some(w)
+            }
+            Err(e) => {
+                warn!("oww: shadow server verifier failed to start ({e}); shadow disabled");
+                None
+            }
+        },
+        VerifyMode::Broken { reason, shadow } => {
+            if shadow {
+                warn!("oww: shadow server verifier misconfigured ({reason}); shadow disabled");
+            } else {
+                verify_enforcing_broken = true;
+                error!(
+                    "oww: mandatory server verifier misconfigured ({reason}); suppressing OWW wakes (fail-closed)"
+                );
+            }
+            None
+        }
+    };
+    let mut verify_ring = FloatRing::new(verify::VERIFY_RING_SAMPLES);
+    let mut verify_cand_id: u64 = 0;
+    info!(
+        "oww: gain_db={oww_gain_db:.1} channel={} (id={oww_ch}) verify={}",
+        if oww_ch == VQE_BNR { "bnr" } else { "omni" },
+        if verify_enforcing {
+            "enforcing"
+        } else if verify_enforcing_broken {
+            "broken_fail_closed"
+        } else if verify_shadow {
+            "shadow"
+        } else {
+            "off"
+        }
     );
 
     // OpenWakeWord runs on its own thread: this loop only copies chunks into a bounded channel, so
@@ -1532,6 +1709,10 @@ fn processing(
         if ring.start_epoch(epoch) {
             level_hist.clear();
             ambient_tracker.clear();
+            verify_ring.clear();
+            if let Some(w) = verify_worker.as_ref() {
+                w.clear_pending();
+            }
             shared.ambient_epoch.fetch_add(1, Relaxed);
             *lock(&shared.ambient) = None;
         }
@@ -1543,6 +1724,7 @@ fn processing(
         }
         if !eng.process(&mics, &spk) {
             ring.clear();
+            verify_ring.clear();
             continue;
         }
         if !voice_on {
@@ -1568,6 +1750,9 @@ fn processing(
         if let Some(d) = omni
             && !d.is_empty()
         {
+            if verify_worker.is_some() {
+                verify_ring.push(d);
+            }
             level_hist.push(d, |end_s, e, blk| {
                 let sb_e = ambient_tracker.speech_band_energy(blk);
                 if !frozen_now && end_s > ambient_unfreeze_at_sample {
@@ -1591,14 +1776,39 @@ fn processing(
             ring.clear();
         }
 
-        if let Some(d) = omni
+        let oww_pcm = if oww_ch == VQE_OMNI {
+            omni
+        } else {
+            match eng.output(oww_ch) {
+                Some(d) if d.len() == frame => Some(d),
+                other => {
+                    warn!(
+                        "oww channel: channel {oww_ch} returned len={:?} (expected {frame}), falling back to VQE_OMNI ({VQE_OMNI})",
+                        other.map(|s| s.len())
+                    );
+                    oww_ch = VQE_OMNI;
+                    omni
+                }
+            }
+        };
+
+        if let Some(d) = oww_pcm
             && let Some(q) = oww_tx.as_ref()
             && shared.oww_on.load(Relaxed)
         {
             let seq = shared.oww_gen.load(Relaxed);
+            // Keep openWakeWord in PCM16 float scale without integer rounding noise at 0 dB gain
+            // (so -83 dBFS quiet speech retains full mantissa precision while loud speech stays
+            // unclipped, completely decoupled from HA STT `mic_gain_db`).
             let pcm: Vec<f32> = d
                 .iter()
-                .map(|&v| f32::from(to_s16((v * gain).clamp(-1.0, 1.0))))
+                .map(|&v| {
+                    if v.is_finite() {
+                        (v * oww_gain * 32768.0).clamp(-32768.0, 32767.0)
+                    } else {
+                        0.0
+                    }
+                })
                 .collect();
             let msg = OwwMsg {
                 seq,
@@ -1653,9 +1863,131 @@ fn processing(
                 } else {
                     // Muted: nothing heard now may survive into a pre-roll or an STT stream.
                     ring.clear();
+                    verify_ring.clear();
                 }
             }
-            None => ring.clear(),
+            None => {
+                ring.clear();
+                verify_ring.clear();
+            }
+        }
+
+        // Poll completed server-side verification decisions before processing any new OWW candidate.
+        if let Some(worker) = verify_worker.as_ref() {
+            while let Some(dec) = worker.try_recv() {
+                if verify_shadow {
+                    info!(
+                        "oww: '{}' verify SHADOW cand_id={} local_accepted={} server_accept={} text='{}' reason={} http={}ms infer={:?}ms score={:.3} level={:.1} dB floor={:.1} dB snr={:.1} dB spk_quiet={}",
+                        dec.meta.phrase,
+                        dec.meta.cand_id,
+                        dec.meta.local_accepted,
+                        dec.accept,
+                        dec.text,
+                        dec.reason,
+                        dec.http_ms,
+                        dec.infer_ms,
+                        dec.meta.score,
+                        dec.meta.level_db,
+                        dec.meta.floor_db,
+                        dec.meta.snr_db,
+                        dec.meta.spk_quiet,
+                    );
+                    continue;
+                }
+                if !dec.accept {
+                    info!(
+                        "oww: '{}' verify REJECT cand_id={} text='{}' reason={} http={}ms infer={:?}ms score={:.3} level={:.1} dB floor={:.1} dB snr={:.1} dB spk_quiet={}",
+                        dec.meta.phrase,
+                        dec.meta.cand_id,
+                        dec.text,
+                        dec.reason,
+                        dec.http_ms,
+                        dec.infer_ms,
+                        dec.meta.score,
+                        dec.meta.level_db,
+                        dec.meta.floor_db,
+                        dec.meta.snr_db,
+                        dec.meta.spk_quiet,
+                    );
+                    continue;
+                }
+                let age_samples = level_hist
+                    .total_samples
+                    .saturating_sub(dec.meta.cand_end_sample);
+                let in_accepted_cooldown = last_accepted_wake_sample.is_some_and(|prev| {
+                    level_hist.total_samples.saturating_sub(prev) < OWW_ACCEPTED_COOLDOWN_SAMPLES
+                });
+                let tts_elapsed = if cur_speaking_mode > 0
+                    && speaking_started_sample > dec.meta.cand_end_sample
+                {
+                    0
+                } else {
+                    dec.meta
+                        .cand_end_sample
+                        .saturating_sub(speaking_started_sample)
+                };
+                let barge_ok = barge_in_accepted(
+                    cur_speaking_mode,
+                    tts_elapsed,
+                    dec.meta.score,
+                    dec.meta.snr_db,
+                );
+                let state_ok = dec.meta.epoch == epoch
+                    && dec.meta.seq == shared.oww_gen.load(Relaxed)
+                    && dec.meta.discontinuity_id == oww_discontinuity_id
+                    && dec.meta.ring_gen == ring.clear_gen()
+                    && shared.accepts_voice(epoch)
+                    && shared.oww_on.load(Relaxed)
+                    && age_samples <= verify::VERIFY_MAX_STALE_SAMPLES
+                    && !in_accepted_cooldown
+                    && barge_ok.is_ok();
+                if !state_ok {
+                    info!(
+                        "oww: '{}' verify ACCEPT discarded (cand_id={} stale/cooldown/state/barge={:?}: age={}ms text='{}' http={}ms)",
+                        dec.meta.phrase,
+                        dec.meta.cand_id,
+                        barge_ok.err(),
+                        age_samples / SAMPLES_PER_MS as u64,
+                        dec.text,
+                        dec.http_ms,
+                    );
+                    continue;
+                }
+                last_accepted_wake_sample = Some(level_hist.total_samples);
+                worker.clear_pending();
+                let n = verified_preroll_samples(
+                    dec.meta.default_after_samples,
+                    age_samples,
+                    dec.meta.offset_ms,
+                    ring.stored(),
+                );
+                let preroll = ring.tail(n);
+                info!(
+                    "oww: '{}' fired (verified cand_id={} text='{}' http={}ms infer={:?}ms age={}ms) score={:.3} preroll={} ms speech_end={} ms level={:.1} dB floor={:.1} dB spk_quiet={} ambient_p15={:?} dropped={oww_dropped}",
+                    dec.meta.phrase,
+                    dec.meta.cand_id,
+                    dec.text,
+                    dec.http_ms,
+                    dec.infer_ms,
+                    age_samples / SAMPLES_PER_MS as u64,
+                    dec.meta.score,
+                    n / SAMPLES_PER_MS,
+                    Opt(dec.meta.speech_end),
+                    dec.meta.level_db,
+                    dec.meta.floor_db,
+                    dec.meta.spk_quiet,
+                    dec.meta.ambient.map(|a| a.p15_dbfs),
+                );
+                shared.wake_pending.fetch_add(1, Relaxed);
+                let _ = tx.send(FrontendEvent::Wake {
+                    epoch,
+                    oww_gen: Some(dec.meta.seq),
+                    phrase: dec.meta.phrase,
+                    level_db: dec.meta.level_db,
+                    ambient: dec.meta.ambient,
+                    preroll,
+                });
+            }
         }
 
         // OpenWakeWord's hit is reported by its thread; build the Wake here so the pre-roll comes
@@ -1669,72 +2001,204 @@ fn processing(
             && shared.accepts_voice(epoch)
             && shared.oww_on.load(Relaxed)
         {
-            let in_accepted_cooldown = last_accepted_wake_sample.is_some_and(|prev| {
-                cand.end_sample.saturating_sub(prev) < OWW_ACCEPTED_COOLDOWN_SAMPLES
-            });
-            if !in_accepted_cooldown {
-                let win = level_hist.window_at(cand.end_sample);
-                let allow_far_quiet = cur_speaking_mode == 0 && spk_quiet;
-                let gate = oww_window_accepted(&win, cand.score, allow_far_quiet).and_then(
-                    |(level_db, floor_db, far_quiet)| {
-                        let elapsed = cand.end_sample.saturating_sub(speaking_started_sample);
-                        barge_in_accepted(cur_speaking_mode, elapsed, cand.score, level_db - floor_db)
+            if verify_enforcing_broken {
+                let dup_reject = last_rejected_log_sample.is_some_and(|prev| {
+                    cand.end_sample.saturating_sub(prev) < OWW_REJECT_DEDUP_SAMPLES
+                });
+                if !dup_reject {
+                    last_rejected_log_sample = Some(cand.end_sample);
+                    warn!(
+                        "oww: '{}' suppressed (mandatory verifier broken/fail-closed, score={:.3})",
+                        cand.phrase, cand.score
+                    );
+                }
+            } else {
+                let in_accepted_cooldown = last_accepted_wake_sample.is_some_and(|prev| {
+                    cand.end_sample.saturating_sub(prev) < OWW_ACCEPTED_COOLDOWN_SAMPLES
+                });
+                if !in_accepted_cooldown {
+                    let win = level_hist.window_at(cand.end_sample);
+                    let allow_far_quiet = cur_speaking_mode == 0 && spk_quiet;
+                    let tts_elapsed =
+                        if cur_speaking_mode > 0 && speaking_started_sample > cand.end_sample {
+                            0
+                        } else {
+                            cand.end_sample.saturating_sub(speaking_started_sample)
+                        };
+                    let verify_gate = oww_window_accepted_for_verify(&win, spk_quiet).and_then(
+                        |(level_db, floor_db, far_quiet)| {
+                            barge_in_accepted(
+                                cur_speaking_mode,
+                                tts_elapsed,
+                                cand.score,
+                                level_db - floor_db,
+                            )
                             .map(|()| (level_db, floor_db, far_quiet))
-                    },
-                );
-                match gate {
-                    Err(reason) => {
-                        let dup_reject = last_rejected_log_sample.is_some_and(|prev| {
-                            cand.end_sample.saturating_sub(prev) < OWW_REJECT_DEDUP_SAMPLES
+                        },
+                    );
+                    let local_gate = oww_window_accepted(&win, cand.score, allow_far_quiet)
+                        .and_then(|(level_db, floor_db, far_quiet)| {
+                            barge_in_accepted(
+                                cur_speaking_mode,
+                                tts_elapsed,
+                                cand.score,
+                                level_db - floor_db,
+                            )
+                            .map(|()| (level_db, floor_db, far_quiet))
                         });
-                        if !dup_reject {
-                            last_rejected_log_sample = Some(cand.end_sample);
-                            let level_db = wake_level_db(&win);
-                            let floor_db = wake_floor_db(&win);
-                            let snr_db = level_db - floor_db;
-                            info!(
-                                "oww: '{}' ignored ({reason}: score={:.3} level={level_db:.1} dB floor={floor_db:.1} dB snr={snr_db:.1} dB)",
-                                cand.phrase, cand.score
+
+                    const OWW_PREROLL_MS: usize = 320;
+                    const OWW_PREROLL_SPK_ACTIVE_MS: usize = 96;
+                    let preroll_ms = if spk_quiet {
+                        OWW_PREROLL_MS
+                    } else {
+                        OWW_PREROLL_SPK_ACTIVE_MS
+                    };
+                    let default_after_raw = preroll_ms * SAMPLES_PER_MS;
+                    let speech_end = level_hist.speech_end_ms();
+                    let offset_ms = shared.command_offset_ms.load(Relaxed);
+                    let now = pulsar_core::now_ms();
+                    let a_epoch = shared.ambient_epoch.load(Relaxed);
+                    let pre_wake_cutoff = cand
+                        .end_sample
+                        .saturating_sub(AMBIENT_PRE_WAKE_GUARD_SAMPLES);
+                    let ambient = ambient_tracker
+                        .estimate_before(pre_wake_cutoff, now, a_epoch)
+                        .or_else(|| *lock(&shared.ambient));
+
+                    // In shadow mode, submit candidates that pass the future enforcing pre-filter
+                    // so shadow logs accurately cover quiet far-room speech too.
+                    if verify_shadow
+                        && let Ok((v_level_db, v_floor_db, _)) = verify_gate
+                        && let Some(worker) = verify_worker.as_ref()
+                    {
+                        let lag = level_hist.total_samples.saturating_sub(cand.end_sample);
+                        if lag <= verify::VERIFY_MAX_STALE_SAMPLES {
+                            let pcm16_le = verify_ring.snapshot_normalized_pcm16_ending_ago(
+                                verify::VERIFY_CLIP_SAMPLES,
+                                lag as usize,
                             );
+                            if !pcm16_le.is_empty() {
+                                verify_cand_id = verify_cand_id.wrapping_add(1);
+                                worker.submit(VerifyJob {
+                                    meta: VerifyMeta {
+                                        cand_id: verify_cand_id,
+                                        epoch,
+                                        seq: cand.seq,
+                                        discontinuity_id: cand.discontinuity_id,
+                                        ring_gen: ring.clear_gen(),
+                                        cand_end_sample: cand.end_sample,
+                                        score: cand.score,
+                                        level_db: v_level_db,
+                                        floor_db: v_floor_db,
+                                        snr_db: v_level_db - v_floor_db,
+                                        spk_quiet,
+                                        speech_end,
+                                        ambient,
+                                        phrase: cand.phrase.clone(),
+                                        default_after_samples: default_after_raw,
+                                        offset_ms,
+                                        local_accepted: local_gate.is_ok(),
+                                    },
+                                    pcm16_le,
+                                });
+                            }
                         }
                     }
-                    Ok((level_db, floor_db, far_quiet)) => {
-                        last_accepted_wake_sample = Some(cand.end_sample);
-                        let speech_end = level_hist.speech_end_ms();
-                        let offset_ms = shared.command_offset_ms.load(Relaxed);
-                        const OWW_PREROLL_MS: usize = 320;
-                        const OWW_PREROLL_SPK_ACTIVE_MS: usize = 96;
-                        let preroll_ms = if spk_quiet {
-                            OWW_PREROLL_MS
-                        } else {
-                            OWW_PREROLL_SPK_ACTIVE_MS
-                        };
-                        let default_after = (preroll_ms * SAMPLES_PER_MS).min(ring.stored());
-                        let n = preroll_samples(Some(default_after), offset_ms, ring.stored());
-                        let preroll = ring.tail(n);
-                        let now = pulsar_core::now_ms();
-                        let a_epoch = shared.ambient_epoch.load(Relaxed);
-                        let pre_wake_cutoff =
-                            cand.end_sample.saturating_sub(AMBIENT_PRE_WAKE_GUARD_SAMPLES);
-                        let ambient = ambient_tracker
-                            .estimate_before(pre_wake_cutoff, now, a_epoch)
-                            .or_else(|| *lock(&shared.ambient));
-                        info!(
-                            "oww: '{}' fired score={:.3} preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB far_quiet={far_quiet} ambient_p15={:?} dropped={oww_dropped}",
-                            cand.phrase,
-                            cand.score,
-                            n / SAMPLES_PER_MS,
-                            Opt(speech_end),
-                            ambient.map(|a| a.p15_dbfs),
-                        );
-                        shared.wake_pending.fetch_add(1, Relaxed);
-                        let _ = tx.send(FrontendEvent::Wake {
-                            epoch,
-                            phrase: cand.phrase,
-                            level_db,
-                            ambient,
-                            preroll,
-                        });
+
+                    let active_gate = if verify_enforcing {
+                        verify_gate
+                    } else {
+                        local_gate
+                    };
+                    match active_gate {
+                        Err(reason) => {
+                            let dup_reject = last_rejected_log_sample.is_some_and(|prev| {
+                                cand.end_sample.saturating_sub(prev) < OWW_REJECT_DEDUP_SAMPLES
+                            });
+                            if !dup_reject {
+                                last_rejected_log_sample = Some(cand.end_sample);
+                                let level_db = wake_level_db(&win);
+                                let floor_db = wake_floor_db(&win);
+                                let snr_db = level_db - floor_db;
+                                info!(
+                                    "oww: '{}' ignored ({reason}: score={:.3} level={level_db:.1} dB floor={floor_db:.1} dB snr={snr_db:.1} dB)",
+                                    cand.phrase, cand.score
+                                );
+                            }
+                        }
+                        Ok((level_db, floor_db, far_quiet)) => {
+                            if verify_enforcing && let Some(worker) = verify_worker.as_ref() {
+                                let lag = level_hist.total_samples.saturating_sub(cand.end_sample);
+                                if lag > verify::VERIFY_MAX_STALE_SAMPLES {
+                                    info!(
+                                        "oww: '{}' verify skipped (stale before submit: lag={}ms score={:.3})",
+                                        cand.phrase,
+                                        lag / SAMPLES_PER_MS as u64,
+                                        cand.score
+                                    );
+                                } else {
+                                    let pcm16_le = verify_ring
+                                        .snapshot_normalized_pcm16_ending_ago(
+                                            verify::VERIFY_CLIP_SAMPLES,
+                                            lag as usize,
+                                        );
+                                    if pcm16_le.is_empty() {
+                                        info!(
+                                            "oww: '{}' verify skipped (empty audio window, score={:.3})",
+                                            cand.phrase, cand.score
+                                        );
+                                    } else {
+                                        verify_cand_id = verify_cand_id.wrapping_add(1);
+                                        worker.submit(VerifyJob {
+                                            meta: VerifyMeta {
+                                                cand_id: verify_cand_id,
+                                                epoch,
+                                                seq: cand.seq,
+                                                discontinuity_id: cand.discontinuity_id,
+                                                ring_gen: ring.clear_gen(),
+                                                cand_end_sample: cand.end_sample,
+                                                score: cand.score,
+                                                level_db,
+                                                floor_db,
+                                                snr_db: level_db - floor_db,
+                                                spk_quiet,
+                                                speech_end,
+                                                ambient,
+                                                phrase: cand.phrase,
+                                                default_after_samples: default_after_raw,
+                                                offset_ms,
+                                                local_accepted: local_gate.is_ok(),
+                                            },
+                                            pcm16_le,
+                                        });
+                                    }
+                                }
+                            } else {
+                                last_accepted_wake_sample = Some(cand.end_sample);
+                                let default_after = default_after_raw.min(ring.stored());
+                                let n =
+                                    preroll_samples(Some(default_after), offset_ms, ring.stored());
+                                let preroll = ring.tail(n);
+                                info!(
+                                    "oww: '{}' fired score={:.3} preroll={} ms speech_end={} ms level={level_db:.1} dB floor={floor_db:.1} dB far_quiet={far_quiet} ambient_p15={:?} dropped={oww_dropped}",
+                                    cand.phrase,
+                                    cand.score,
+                                    n / SAMPLES_PER_MS,
+                                    Opt(speech_end),
+                                    ambient.map(|a| a.p15_dbfs),
+                                );
+                                shared.wake_pending.fetch_add(1, Relaxed);
+                                let _ = tx.send(FrontendEvent::Wake {
+                                    epoch,
+                                    oww_gen: Some(cand.seq),
+                                    phrase: cand.phrase,
+                                    level_db,
+                                    ambient,
+                                    preroll,
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -1764,14 +2228,16 @@ fn processing(
                     );
                     let now = pulsar_core::now_ms();
                     let a_epoch = shared.ambient_epoch.load(Relaxed);
-                    let pre_wake_cutoff =
-                        level_hist.total_samples.saturating_sub(AMBIENT_PRE_WAKE_GUARD_SAMPLES);
+                    let pre_wake_cutoff = level_hist
+                        .total_samples
+                        .saturating_sub(AMBIENT_PRE_WAKE_GUARD_SAMPLES);
                     let ambient = ambient_tracker
                         .estimate_before(pre_wake_cutoff, now, a_epoch)
                         .or_else(|| *lock(&shared.ambient));
                     shared.wake_pending.fetch_add(1, Relaxed);
                     let _ = tx.send(FrontendEvent::Wake {
                         epoch,
+                        oww_gen: None,
                         phrase: hit.phrase,
                         level_db,
                         ambient,
@@ -1854,6 +2320,7 @@ mod tests {
         ring.push(&[0.5, 0.75], 1.0).unwrap();
         let wake = FrontendEvent::Wake {
             epoch: before_mute,
+            oww_gen: None,
             phrase: "Алиса".to_owned(),
             level_db: -20.0,
             ambient: None,
@@ -2214,7 +2681,10 @@ mod tests {
 
         // Flat steady hum at -70 dB -> rejected (SNR ~0 dB, below OWW_CLEAR_SPEECH_DB).
         let hum = [p(-70.0); LEVEL_CHUNKS];
-        assert!(!oww_level_accepted(wake_level_db(&hum), wake_floor_db(&hum)));
+        assert!(!oww_level_accepted(
+            wake_level_db(&hum),
+            wake_floor_db(&hum)
+        ));
 
         // Quiet room creak/phantom at -81.3 dB over -91.6 dB floor -> rejected (below -77 dB).
         let mut silence_creak = [p(-91.6); LEVEL_CHUNKS];
@@ -2302,7 +2772,10 @@ mod tests {
         far_click[10] = p(-74.0);
         far_click[11] = p(-74.0);
         far_click[12] = p(-74.0);
-        assert_eq!(oww_window_accepted(&far_click, 1.0, true), Err("short_burst"));
+        assert_eq!(
+            oww_window_accepted(&far_click, 1.0, true),
+            Err("short_burst")
+        );
 
         // AmbientNoiseTracker computes p15 excluding post-cutoff samples and attenuates 60 Hz hum
         // in the parallel 250–3400 Hz speech-band metric.
@@ -2314,7 +2787,9 @@ mod tests {
         for i in 61..=90u64 {
             tr.push_block(i * 512, p(-40.0), p(-42.0));
         }
-        let est = tr.estimate_before(60 * 512, 5_000, 1).expect("fresh estimate");
+        let est = tr
+            .estimate_before(60 * 512, 5_000, 1)
+            .expect("fresh estimate");
         assert!((est.p15_dbfs - (-68.0)).abs() < 0.2);
         assert!((est.speech_band_p15_dbfs - (-70.0)).abs() < 0.2);
         assert_eq!(est.valid_frames, 60);
@@ -2330,14 +2805,20 @@ mod tests {
         let e_1k_in = mean_square(&tone_1k[1024..]);
         let _ = tr_f.speech_band_energy(&tone_1k[..1024]);
         let e_1k_out = tr_f.speech_band_energy(&tone_1k[1024..]);
-        assert!(e_1k_out > e_1k_in * 0.75, "1 kHz attenuated too much: {e_1k_out} vs {e_1k_in}");
+        assert!(
+            e_1k_out > e_1k_in * 0.75,
+            "1 kHz attenuated too much: {e_1k_out} vs {e_1k_in}"
+        );
 
         tr_f.clear();
         let hum_60 = make_sine(60.0);
         let e_60_in = mean_square(&hum_60[1024..]);
         let _ = tr_f.speech_band_energy(&hum_60[..1024]);
         let e_60_out = tr_f.speech_band_energy(&hum_60[1024..]);
-        assert!(e_60_out < e_60_in * 0.03, "60 Hz hum not suppressed: {e_60_out} vs {e_60_in}");
+        assert!(
+            e_60_out < e_60_in * 0.03,
+            "60 Hz hum not suppressed: {e_60_out} vs {e_60_in}"
+        );
 
         // Stale pre-TTS blocks older than 6.5 s (104_000 samples) must be excluded.
         let mut tr_age = AmbientNoiseTracker::new();
@@ -2351,17 +2832,134 @@ mod tests {
         let est_fresh = tr_age
             .estimate_before(320_000 + 35 * 512, 25_000, 1)
             .expect("fresh post-TTS estimate");
-        assert!((est_fresh.p15_dbfs - (-65.0)).abs() < 0.2, "got {}", est_fresh.p15_dbfs);
+        assert!(
+            (est_fresh.p15_dbfs - (-65.0)).abs() < 0.2,
+            "got {}",
+            est_fresh.p15_dbfs
+        );
         assert_eq!(est_fresh.valid_frames, 35);
 
         // Barge-in hardening rejects the 18:30:42 self-interrupt (0.815, 5.5 dB, 700 ms at >=8.5/10)
         // and accepts clear intentional interrupts.
         assert!(barge_in_accepted(0, 0, 0.70, 4.5).is_ok());
-        assert_eq!(barge_in_accepted(2, 11_200, 0.815, 5.5), Err("barge_in_holdoff_loud"));
-        assert_eq!(barge_in_accepted(2, 16_000, 0.815, 9.0), Err("barge_in_score_loud"));
-        assert_eq!(barge_in_accepted(2, 16_000, 0.95, 5.5), Err("barge_in_snr_loud"));
+        assert_eq!(
+            barge_in_accepted(2, 11_200, 0.815, 5.5),
+            Err("barge_in_holdoff_loud")
+        );
+        assert_eq!(
+            barge_in_accepted(2, 16_000, 0.815, 9.0),
+            Err("barge_in_score_loud")
+        );
+        assert_eq!(
+            barge_in_accepted(2, 16_000, 0.95, 5.5),
+            Err("barge_in_snr_loud")
+        );
         assert!(barge_in_accepted(2, 16_000, 0.95, 10.0).is_ok());
-        assert_eq!(barge_in_accepted(1, 3_000, 0.95, 10.0), Err("barge_in_holdoff"));
+        assert_eq!(
+            barge_in_accepted(1, 3_000, 0.95, 10.0),
+            Err("barge_in_holdoff")
+        );
         assert!(barge_in_accepted(1, 6_400, 0.88, 7.0).is_ok());
+
+        // Verify-mode acoustic pre-filter:
+        // 1) Exact Dec 24 13:48:57 missed quiet voice (-83.3 dB over -95.8 dB floor, SNR 12.5 dB):
+        //    forwarded to domovoy-verify when spk_quiet=true.
+        let mut dec24_quiet = [p(-95.8); LEVEL_CHUNKS];
+        for v in &mut dec24_quiet[..10] {
+            *v = p(-83.3);
+        }
+        assert_eq!(
+            oww_window_accepted_for_verify(&dec24_quiet, true).map(|(_, _, fq)| fq),
+            Ok(true)
+        );
+        // 2) Speech during active playback (-63 dB over -66.5 dB floor, SNR 3.5 dB): forwarded!
+        let mut music_voice = [p(-66.5); LEVEL_CHUNKS];
+        for v in &mut music_voice[..12] {
+            *v = p(-63.0);
+        }
+        assert!(oww_window_accepted_for_verify(&music_voice, false).is_ok());
+        // 3) Steady AEC music leak (-62.4 dB over -64.6 dB floor, SNR 2.2 dB): still blocked locally!
+        assert_eq!(
+            oww_window_accepted_for_verify(&music_leak, false),
+            Err("low_snr")
+        );
+        // 4) Single-block room click: still blocked locally without HTTP round-trip!
+        assert_eq!(oww_window_accepted_for_verify(&click, true), Err("impulse"));
+        // 5) Verified preroll anchor math with simulated OWW lag + HTTP lag, both offset signs,
+        //    and short continuous ring clamping (never drops to 0).
+        let default_after = 320 * SAMPLES_PER_MS; // 5120
+        let oww_lag = 80 * SAMPLES_PER_MS as u64; // 1280
+        let http_lag = 140 * SAMPLES_PER_MS as u64; // 2240
+        let total_age = oww_lag + http_lag; // 3520 (220 ms)
+        assert_eq!(
+            verified_preroll_samples(default_after, total_age, 0, PREROLL_SAMPLES),
+            540 * SAMPLES_PER_MS
+        );
+        assert_eq!(
+            verified_preroll_samples(default_after, total_age, 50, PREROLL_SAMPLES),
+            490 * SAMPLES_PER_MS
+        );
+        assert_eq!(
+            verified_preroll_samples(default_after, total_age, -50, PREROLL_SAMPLES),
+            590 * SAMPLES_PER_MS
+        );
+        // Short continuous ring (300 ms = 4800 samples): clamps to available 4800 instead of 0.
+        assert_eq!(
+            verified_preroll_samples(default_after, total_age, 0, 300 * SAMPLES_PER_MS),
+            300 * SAMPLES_PER_MS
+        );
+
+        // 6) PCM marker alignment test: verify the exact command-start sample is preserved across
+        //    OWW lag + HTTP verification RTT.
+        let mut pr = PrerollRing::new(48, 512);
+        let cmd_start_sample = 20 * 512usize; // 640 ms mark
+        let mut total_pushed = 0usize;
+        for blk in 0..30usize {
+            let mut chunk = [0.0f32; 512];
+            for (j, s) in chunk.iter_mut().enumerate() {
+                let idx = blk * 512 + j;
+                *s = if idx >= cmd_start_sample { 0.5 } else { 0.1 };
+            }
+            pr.push(&chunk, 1.0);
+            total_pushed += 512;
+        }
+        // Candidate ended at cmd_start_sample (20*512); now at 30*512 -> total_age = 10*512 (320 ms).
+        let n_zero =
+            verified_preroll_samples(0, (total_pushed - cmd_start_sample) as u64, 0, pr.stored());
+        let tail = pr.tail(n_zero);
+        assert_eq!(tail.len(), 10 * 512);
+        assert!(
+            tail.iter().all(|&s| s > 10_000),
+            "first command syllable lost!"
+        );
+
+        // 7) Engine switch (`oww_gen` bump or `oww_on` off) discards queued OWW Wake and calls
+        //    `wake_handled()` properly.
+        let sh = Shared::new(false);
+        sh.set_detection(true);
+        sh.oww_on.store(true, Relaxed);
+        sh.oww_gen.store(5, Relaxed);
+        let ep = sh.voice_epoch();
+        let oww_wake = FrontendEvent::Wake {
+            epoch: ep,
+            oww_gen: Some(5),
+            phrase: "domovoy".to_owned(),
+            level_db: -70.0,
+            ambient: None,
+            preroll: Vec::new(),
+        };
+        sh.wake_pending.fetch_add(1, Relaxed);
+        assert!(!sh.discard_stale_voice(&oww_wake));
+        sh.oww_gen.fetch_add(1, Relaxed);
+        assert!(sh.discard_stale_voice(&oww_wake));
+        assert_eq!(sh.wake_pending.load(Acquire), 0);
+
+        // 8) TTS starting during HTTP verify (`speaking_started_sample > cand_end_sample` -> 0)
+        //    is caught by `barge_in_accepted` holdoff.
+        assert_eq!(barge_in_accepted(1, 0, 0.99, 15.0), Err("barge_in_holdoff"));
+        assert_eq!(
+            barge_in_accepted(2, 0, 0.99, 15.0),
+            Err("barge_in_holdoff_loud")
+        );
     }
 }

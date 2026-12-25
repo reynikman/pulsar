@@ -11,6 +11,7 @@ mod frontend;
 mod messages;
 pub mod oww;
 mod spectrum;
+mod verify;
 
 pub use frontend::{FrontendEvent, FrontendHandle, FrontendStats, ModelId, VoiceEpoch, spawn};
 pub use spectrum::SpectrumAnalyzer;
