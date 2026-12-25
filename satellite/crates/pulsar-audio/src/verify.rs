@@ -12,7 +12,7 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::Path;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Condvar, Mutex};
@@ -133,18 +133,16 @@ impl FloatRing {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct VerifyEndpoint {
-    /// Parsed directly when URL uses an IP literal; `None` for hostnames (resolved lazily on the
-    /// worker thread, never on the audio processing thread).
-    pub(crate) literal_addr: Option<SocketAddr>,
-    pub(crate) host: String,
-    pub(crate) port: u16,
+    /// IP literal + port (no blocking DNS anywhere on either processing or worker thread).
+    pub(crate) addr: SocketAddr,
     pub(crate) host_header: String,
     pub(crate) path: String,
     pub(crate) raw: String,
 }
 
 impl VerifyEndpoint {
-    /// Pure syntactic URL parsing (zero blocking DNS on the caller's thread).
+    /// Pure syntactic URL parsing requiring an explicit IP literal (`http://<ip>:<port><path>`),
+    /// eliminating uninterruptible blocking DNS on both the audio and worker threads.
     pub(crate) fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         let rest = trimmed
@@ -169,33 +167,19 @@ impl VerifyEndpoint {
         let path = if path == "/" { "/verify" } else { path };
 
         let (host, port) = parse_authority(authority)?;
-        let literal_addr = authority.parse::<SocketAddr>().ok().or_else(|| {
-            let stripped = host.trim_start_matches('[').trim_end_matches(']');
-            stripped
-                .parse::<std::net::IpAddr>()
-                .ok()
-                .map(|ip| SocketAddr::new(ip, port))
-        });
+        let ip = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| format!("verify_url must use an IP literal, not hostname '{host}'"))?;
+        let addr = SocketAddr::new(ip, port);
 
         Ok(Self {
-            literal_addr,
-            host,
-            port,
+            addr,
             host_header: authority.to_string(),
             path: path.to_string(),
             raw: trimmed.to_string(),
         })
-    }
-
-    fn resolve_addr(&self) -> Result<SocketAddr, String> {
-        if let Some(sa) = self.literal_addr {
-            return Ok(sa);
-        }
-        (self.host.as_str(), self.port)
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve {}: {e}", self.host_header))?
-            .next()
-            .ok_or_else(|| format!("resolve {}: no addresses", self.host_header))
     }
 }
 
@@ -504,17 +488,12 @@ fn verify_http_inner(
         return fail_closed("empty_pcm");
     }
 
-    let addr = match endpoint.resolve_addr() {
-        Ok(a) => a,
-        Err(e) => return fail_closed(e),
-    };
-
     let rem = deadline.saturating_duration_since(Instant::now());
     if rem.is_zero() {
         return fail_closed("deadline");
     }
     let connect_to = VERIFY_CONNECT_TIMEOUT.min(rem);
-    let mut stream = match TcpStream::connect_timeout(&addr, connect_to) {
+    let mut stream = match TcpStream::connect_timeout(&endpoint.addr, connect_to) {
         Ok(s) => s,
         Err(e) => return fail_closed(format!("connect:{e}")),
     };
@@ -653,6 +632,9 @@ fn parse_framing(headers: &[u8]) -> Result<HttpFraming, &'static str> {
             }
             content_length = Some(cl);
         } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            if saw_te {
+                return Err("duplicate_transfer_encoding");
+            }
             saw_te = true;
             if val.eq_ignore_ascii_case("chunked") {
                 chunked = true;
@@ -687,8 +669,9 @@ fn decode_chunked(body: &[u8]) -> Option<Vec<u8>> {
         let size = usize::from_str_radix(size_hex, 16).ok()?;
         pos = pos.checked_add(crlf)?.checked_add(2)?;
         if size == 0 {
-            // Require terminating CRLF (end of zero-size chunk; optional trailers must end with CRLF).
-            if body.get(pos..pos.checked_add(2)?) == Some(b"\r\n") {
+            // Require exact terminating CRLF with zero trailing bytes.
+            let end = pos.checked_add(2)?;
+            if end == body.len() && &body[pos..end] == b"\r\n" {
                 return Some(out);
             }
             return None;
@@ -1019,7 +1002,10 @@ impl<'a> JsonParser<'a> {
                 }
                 loop {
                     self.skip_ws();
-                    let _ = self.parse_string()?;
+                    let nested_key = self.parse_string()?;
+                    if nested_key == "accept" {
+                        return Err("nested_accept");
+                    }
                     self.skip_ws();
                     if self.peek() != Some(b':') {
                         return Err("bad_json_colon");
@@ -1163,17 +1149,14 @@ mod tests {
     }
 
     #[test]
-    fn verify_endpoint_parses_syntactically_without_dns() {
+    fn verify_endpoint_requires_ip_literal_with_no_dns() {
         let ep = VerifyEndpoint::parse("http://192.168.1.82:10210/verify\n").unwrap();
-        assert_eq!(ep.literal_addr.unwrap().to_string(), "192.168.1.82:10210");
+        assert_eq!(ep.addr.to_string(), "192.168.1.82:10210");
         assert_eq!(ep.host_header, "192.168.1.82:10210");
         assert_eq!(ep.path, "/verify");
 
-        // Hostname parses syntactically with no blocking DNS during parse().
-        let host_ep = VerifyEndpoint::parse("http://nonexistent.invalid:10210/verify").unwrap();
-        assert!(host_ep.literal_addr.is_none());
-        assert_eq!(host_ep.host, "nonexistent.invalid");
-        assert_eq!(host_ep.port, 10210);
+        // Hostnames are rejected so neither processing nor worker ever blocks on DNS.
+        assert!(VerifyEndpoint::parse("http://nonexistent.invalid:10210/verify").is_err());
 
         let ep2 = VerifyEndpoint::parse("http://127.0.0.1:8080").unwrap();
         assert_eq!(ep2.path, "/verify");
@@ -1226,15 +1209,19 @@ mod tests {
         let trunc = parse_verify_json(r#"{"accept":true"#);
         assert!(!trunc.accept);
 
-        // Nested "accept":true MUST NOT be treated as top-level accept!
+        // Nested "accept" MUST fail closed even alongside a top-level "accept":true!
         let nested_only = parse_verify_json(r#"{"meta":{"accept":true}}"#);
         assert!(!nested_only.accept);
-        assert_eq!(nested_only.reason, "bad_json_accept");
+        assert_eq!(nested_only.reason, "nested_accept");
 
-        let nested_then_false =
-            parse_verify_json(r#"{"meta":{"accept":true},"accept":false,"text":"домой"}"#);
-        assert!(!nested_then_false.accept);
-        assert_eq!(nested_then_false.text, "домой");
+        let nested_and_true = parse_verify_json(r#"{"meta":{"accept":false},"accept":true}"#);
+        assert!(!nested_and_true.accept);
+        assert_eq!(nested_and_true.reason, "nested_accept");
+
+        let nested_other =
+            parse_verify_json(r#"{"meta":{"model":"gigaam"},"accept":false,"text":"домой"}"#);
+        assert!(!nested_other.accept);
+        assert_eq!(nested_other.text, "домой");
 
         // Duplicate top-level "accept" MUST fail closed!
         let dup = parse_verify_json(r#"{"accept":false,"accept":true}"#);
@@ -1269,6 +1256,18 @@ mod tests {
         let unterm =
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{\"accept\":true}\r\n";
         assert!(!parse_http_verify_response(unterm).accept);
+
+        // Duplicate Transfer-Encoding headers (e.g. gzip + chunked) MUST fail closed!
+        let dup_te = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{\"accept\":true}\r\n0\r\n\r\n";
+        let r_te = parse_http_verify_response(dup_te);
+        assert!(!r_te.accept);
+        assert_eq!(r_te.reason, "duplicate_transfer_encoding");
+
+        // Trailing bytes after chunked 0\r\n\r\n terminator MUST fail closed!
+        let chunk_trail = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{\"accept\":true}\r\n0\r\n\r\nextra";
+        let r_tr = parse_http_verify_response(chunk_trail);
+        assert!(!r_tr.accept);
+        assert_eq!(r_tr.reason, "bad_chunked");
 
         // Valid chunked response.
         let good_chunk = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nf\r\n{\"accept\":true}\r\n0\r\n\r\n";
