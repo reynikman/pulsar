@@ -313,11 +313,17 @@ struct VerifyMailbox {
     closed: bool,
 }
 
+struct VerifyCancelState {
+    closed: bool,
+    stream: Option<TcpStream>,
+}
+
 /// Non-blocking background verification worker with a 1-slot latest-wins mailbox and clean
-/// cancellable shutdown (`Drop` shuts down any active socket and joins the worker thread).
+/// cancellable shutdown (`Drop` atomically marks closed, shuts down any active socket, and joins
+/// the worker thread).
 pub(crate) struct VerifyWorker {
     mailbox: Arc<(Mutex<VerifyMailbox>, Condvar)>,
-    active_stream: Arc<Mutex<Option<TcpStream>>>,
+    cancel: Arc<Mutex<VerifyCancelState>>,
     rx: Receiver<VerifyDecision>,
     thread: Option<JoinHandle<()>>,
 }
@@ -331,10 +337,13 @@ impl VerifyWorker {
             }),
             Condvar::new(),
         ));
-        let active_stream: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(None));
+        let cancel = Arc::new(Mutex::new(VerifyCancelState {
+            closed: false,
+            stream: None,
+        }));
         let (tx, rx) = channel::<VerifyDecision>();
         let mb = mailbox.clone();
-        let active = active_stream.clone();
+        let cancel_worker = cancel.clone();
         let thread = std::thread::Builder::new()
             .name("oww-verify".into())
             .spawn(move || {
@@ -359,7 +368,7 @@ impl VerifyWorker {
                         }
                     };
                     let Some(job) = job else { break };
-                    let decision = verify_http_with_cancel(&endpoint, &job, &active);
+                    let decision = verify_http_with_cancel(&endpoint, &job, &cancel_worker);
                     if tx.send(decision).is_err() {
                         break;
                     }
@@ -368,7 +377,7 @@ impl VerifyWorker {
             .map_err(|e| format!("spawn oww-verify thread: {e}"))?;
         Ok(Self {
             mailbox,
-            active_stream,
+            cancel,
             rx,
             thread: Some(thread),
         })
@@ -414,10 +423,15 @@ impl Drop for VerifyWorker {
             guard.pending = None;
             cvar.notify_one();
         }
-        if let Some(stream) = match self.active_stream.lock() {
-            Ok(mut g) => g.take(),
-            Err(e) => e.into_inner().take(),
-        } {
+        let active = {
+            let mut g = match self.cancel.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            g.closed = true;
+            g.stream.take()
+        };
+        if let Some(stream) = active {
             let _ = stream.shutdown(Shutdown::Both);
         }
         if let Some(handle) = self.thread.take() {
@@ -427,16 +441,16 @@ impl Drop for VerifyWorker {
 }
 
 struct ActiveStreamGuard<'a> {
-    slot: &'a Mutex<Option<TcpStream>>,
+    cancel: &'a Mutex<VerifyCancelState>,
 }
 
 impl Drop for ActiveStreamGuard<'_> {
     fn drop(&mut self) {
-        let mut g = match self.slot.lock() {
+        let mut g = match self.cancel.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        *g = None;
+        g.stream = None;
     }
 }
 
@@ -445,18 +459,21 @@ impl Drop for ActiveStreamGuard<'_> {
 /// invalid JSON.
 #[cfg(test)]
 pub(crate) fn verify_http(endpoint: &VerifyEndpoint, job: &VerifyJob) -> VerifyDecision {
-    let slot = Mutex::new(None);
-    verify_http_with_cancel(endpoint, job, &slot)
+    let cancel = Mutex::new(VerifyCancelState {
+        closed: false,
+        stream: None,
+    });
+    verify_http_with_cancel(endpoint, job, &cancel)
 }
 
 fn verify_http_with_cancel(
     endpoint: &VerifyEndpoint,
     job: &VerifyJob,
-    active_slot: &Mutex<Option<TcpStream>>,
+    cancel: &Mutex<VerifyCancelState>,
 ) -> VerifyDecision {
     let started = Instant::now();
     let deadline = started + VERIFY_TOTAL_TIMEOUT;
-    let outcome = verify_http_inner(endpoint, &job.meta, &job.pcm16_le, deadline, active_slot);
+    let outcome = verify_http_inner(endpoint, &job.meta, &job.pcm16_le, deadline, cancel);
     let http_ms = started.elapsed().as_millis() as u64;
     VerifyDecision {
         meta: job.meta.clone(),
@@ -477,15 +494,48 @@ fn fail_closed(reason: impl Into<String>) -> VerifyHttpOutcome {
     }
 }
 
+fn write_all_deadline(
+    stream: &mut TcpStream,
+    mut buf: &[u8],
+    deadline: Instant,
+) -> Result<(), String> {
+    while !buf.is_empty() {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("deadline".into());
+        }
+        stream
+            .set_write_timeout(Some(rem))
+            .map_err(|e| format!("write_timeout_cfg:{e}"))?;
+        match stream.write(buf) {
+            Ok(0) => return Err("write:eof".into()),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("write:{e}")),
+        }
+    }
+    Ok(())
+}
+
 fn verify_http_inner(
     endpoint: &VerifyEndpoint,
     meta: &VerifyMeta,
     pcm16_le: &[u8],
     deadline: Instant,
-    active_slot: &Mutex<Option<TcpStream>>,
+    cancel: &Mutex<VerifyCancelState>,
 ) -> VerifyHttpOutcome {
     if pcm16_le.is_empty() {
         return fail_closed("empty_pcm");
+    }
+
+    {
+        let g = match cancel.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if g.closed {
+            return fail_closed("cancelled");
+        }
     }
 
     let rem = deadline.saturating_duration_since(Instant::now());
@@ -499,22 +549,24 @@ fn verify_http_inner(
     };
     let _ = stream.set_nodelay(true);
 
-    if let Ok(cloned) = stream.try_clone() {
-        let mut g = match active_slot.lock() {
+    // Atomically check `closed` and register the cloned socket under one lock so Drop can never
+    // miss an active stream; fail closed if cloning fails.
+    let cloned = match stream.try_clone() {
+        Ok(c) => c,
+        Err(e) => return fail_closed(format!("clone:{e}")),
+    };
+    {
+        let mut g = match cancel.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        *g = Some(cloned);
+        if g.closed {
+            let _ = stream.shutdown(Shutdown::Both);
+            return fail_closed("cancelled");
+        }
+        g.stream = Some(cloned);
     }
-    let _active_guard = ActiveStreamGuard { slot: active_slot };
-
-    let rem_write = deadline.saturating_duration_since(Instant::now());
-    if rem_write.is_zero() {
-        return fail_closed("deadline");
-    }
-    if let Err(e) = stream.set_write_timeout(Some(rem_write)) {
-        return fail_closed(format!("write_timeout_cfg:{e}"));
-    }
+    let _active_guard = ActiveStreamGuard { cancel };
 
     let sep = if endpoint.path.contains('?') {
         '&'
@@ -541,12 +593,14 @@ fn verify_http_inner(
         pcm16_le.len(),
     );
 
-    if let Err(e) = stream
-        .write_all(headers.as_bytes())
-        .and_then(|()| stream.write_all(pcm16_le))
-        .and_then(|()| stream.flush())
-    {
-        return fail_closed(format!("write:{e}"));
+    if let Err(reason) = write_all_deadline(&mut stream, headers.as_bytes(), deadline) {
+        return fail_closed(reason);
+    }
+    if let Err(reason) = write_all_deadline(&mut stream, pcm16_le, deadline) {
+        return fail_closed(reason);
+    }
+    if let Err(e) = stream.flush() {
+        return fail_closed(format!("flush:{e}"));
     }
 
     let mut resp = Vec::with_capacity(512);
@@ -599,6 +653,10 @@ fn verify_http_inner(
             // Fail closed on ANY read error, including after a partial body!
             Err(e) => return fail_closed(format!("read:{e}")),
         }
+    }
+
+    if Instant::now() > deadline {
+        return fail_closed("deadline");
     }
 
     parse_http_verify_response(&resp)
